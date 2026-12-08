@@ -26,6 +26,8 @@
 #define WIRE_BELOW 16   /* how far below two nodes a wire goes round them */
 #define WIRE_W 2        /* width of a wire, which has a dark edge 1 wide on each side as well */
 #define WIRE_REACH 5    /* how close to a wire the pointer has to be to pick it */
+#define COLOUR_LIT 0xffffff
+#define COLOUR_PICKED 0xffd166
 #define ITEM_X 16       /* where the palette shows its node */
 #define ITEM_Y 44
 
@@ -34,6 +36,9 @@ struct Node {
     double x, y;           /* centre, in image coordinates */
     Node *in[NODE_INPUTS]; /* the node whose output is wired to each input, or NULL */
 };
+
+/* How a node's outline or a wire is drawn: plainly, lit under the pointer, or picked. */
+typedef enum { LOOK_PLAIN, LOOK_LIT, LOOK_PICKED, LOOKS } Look;
 
 /* A wire, known by the input that it goes into. */
 typedef struct {
@@ -73,7 +78,8 @@ typedef struct {
     double node_dx, node_dy; /* from the moved node's top-left corner to the pointer */
     double from_x, from_y; /* where the moved node was picked up */
     Wire hot;              /* the wire that a click would pick */
-    Wire picked;           /* the wire that Delete would remove */
+    Wire picked;           /* the wire that Delete would remove... */
+    Node *picked_node;     /* ...or the node that it would; never both */
     cairo_t *probe;        /* for finding the wire under the pointer; nothing is drawn with it */
     GdkCursor *palette_cursor;   /* which cursor the palette is showing */
     gboolean item_hover;         /* the pointer is over the palette's node */
@@ -420,11 +426,12 @@ static void set_colour(cairo_t *cr, guint32 rgb)
     cairo_set_source_rgb(cr, (rgb >> 16) / 255.0, (rgb >> 8 & 0xff) / 255.0, (rgb & 0xff) / 255.0);
 }
 
-/* A blend node with its top-left corner at (x, y) in the coordinates of widget. Its outline
- * is lit, or one of its dots: lit_port is that dot's number, or BODY for none. */
-static void draw_node(cairo_t *cr, GtkWidget *widget, double x, double y, gboolean lit,
+/* A blend node with its top-left corner at (x, y) in the coordinates of widget. One of its
+ * dots may be lit: lit_port is that dot's number, or BODY for none. */
+static void draw_node(cairo_t *cr, GtkWidget *widget, double x, double y, Look look,
                       int lit_port, double alpha)
 {
+    static const guint32 outlines[LOOKS] = { 0x7a808a, COLOUR_LIT, COLOUR_PICKED };
     double r = NODE_RADIUS, l = x + 0.5, t = y + 0.5, w = NODE_W - 1, h = NODE_H - 1;
 
     cairo_push_group(cr);
@@ -436,7 +443,7 @@ static void draw_node(cairo_t *cr, GtkWidget *widget, double x, double y, gboole
     cairo_close_path(cr);
     set_colour(cr, 0x3a3d44);
     cairo_fill_preserve(cr);
-    set_colour(cr, lit ? 0xffffff : 0x7a808a);
+    set_colour(cr, outlines[look]);
     cairo_set_line_width(cr, 1);
     cairo_stroke(cr);
 
@@ -461,7 +468,7 @@ static void draw_node(cairo_t *cr, GtkWidget *widget, double x, double y, gboole
         port_offset(port, &px, &py);
         cairo_new_path(cr);
         cairo_arc(cr, x + px, y + py, PORT_R - 0.5, 0, 2 * G_PI);
-        set_colour(cr, port == lit_port ? 0xffd166 : 0xaeb4bf);
+        set_colour(cr, port == lit_port ? COLOUR_PICKED : 0xaeb4bf);
         cairo_fill_preserve(cr);
         set_colour(cr, 0x1c1d20);
         cairo_stroke(cr);
@@ -479,18 +486,15 @@ static void draw_placing(cairo_t *cr, GtkWidget *widget, Viewer *v)
     if (!v->placing || !gtk_widget_translate_coordinates(v->area, widget, 0, 0, &dx, &dy))
         return;
     draw_node(cr, widget, dx + drawn_origin(v, v->place_x), dy + drawn_origin(v, v->place_y),
-              v->droppable, BODY, v->droppable ? 0.85 : 0.45);
+              v->droppable ? LOOK_LIT : LOOK_PLAIN, BODY, v->droppable ? 0.85 : 0.45);
 }
-
-/* How a wire is drawn: plainly, lit under the pointer, or picked. */
-typedef enum { WIRE_PLAIN, WIRE_HOT, WIRE_PICKED, WIRE_LOOKS } WireLook;
 
 /* Draw the wires in the path with one look: either the dark edges that make them show
  * against the image, or the wires themselves on top of those. */
-static void stroke_wires(cairo_t *cr, WireLook look, gboolean edges)
+static void stroke_wires(cairo_t *cr, Look look, gboolean edges)
 {
-    static const guint32 colours[WIRE_LOOKS] = { 0xd5d9e0, 0xffffff, 0xffd166 };
-    double width = look == WIRE_PLAIN ? WIRE_W : WIRE_W + 1;
+    static const guint32 colours[LOOKS] = { 0xd5d9e0, COLOUR_LIT, COLOUR_PICKED };
+    double width = look == LOOK_PLAIN ? WIRE_W : WIRE_W + 1;
     cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
     cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
     set_colour(cr, edges ? 0x151517 : colours[look]);
@@ -502,20 +506,20 @@ static void stroke_wires(cairo_t *cr, WireLook look, gboolean edges)
  * output part smoothly, and the one under the pointer and the picked one above the rest. */
 static void draw_wires(Viewer *v, cairo_t *cr)
 {
-    for (int pass = 0; pass < 2 * WIRE_LOOKS; pass++) {
-        WireLook look = pass % WIRE_LOOKS;
+    for (int pass = 0; pass < 2 * LOOKS; pass++) {
+        Look look = pass % LOOKS;
         for (guint i = 0; i < v->nodes->len; i++) {
             Node *node = g_ptr_array_index(v->nodes, i);
             for (int port = 0; port < NODE_INPUTS; port++) {
                 Wire wire = { node, port };
-                WireLook its = same_wire(wire, v->picked) ? WIRE_PICKED
-                               : same_wire(wire, v->hot)  ? WIRE_HOT
-                                                          : WIRE_PLAIN;
+                Look its = same_wire(wire, v->picked) ? LOOK_PICKED
+                           : same_wire(wire, v->hot)  ? LOOK_LIT
+                                                      : LOOK_PLAIN;
                 if (node->in[port] && its == look)
                     input_wire_path(v, cr, node, port);
             }
         }
-        stroke_wires(cr, look, pass < WIRE_LOOKS);
+        stroke_wires(cr, look, pass < LOOKS);
     }
 }
 
@@ -525,6 +529,31 @@ static void add_node(Viewer *v, double x, double y)
     Node *node = g_new0(Node, 1);
     set_node_corner(v, node, x, y);
     g_ptr_array_add(v->nodes, node);
+}
+
+/* Take a node off the canvas, along with the wires into it and out of it. */
+static void remove_node(Viewer *v, Node *node)
+{
+    gboolean dragged = node == v->drag_node;
+    for (guint i = 0; i < v->nodes->len; i++) {
+        Node *other = g_ptr_array_index(v->nodes, i);
+        for (int port = 0; port < NODE_INPUTS; port++)
+            if (other->in[port] == node)
+                other->in[port] = NULL;
+    }
+    if (v->picked_node == node)
+        v->picked_node = NULL;
+    if (v->lit == node)
+        v->lit = NULL;
+    if (v->hot.node == node)
+        v->hot.node = NULL;
+    g_ptr_array_remove(v->nodes, node);
+    gtk_widget_queue_draw(v->area);
+    /* A node that goes while it is being moved leaves the button with nothing to do. */
+    if (dragged)
+        end_drag(v);
+    else
+        update_lit(v);
 }
 
 static gboolean on_draw(GtkWidget *area, cairo_t *cr, Viewer *v)
@@ -557,7 +586,10 @@ static gboolean on_draw(GtkWidget *area, cairo_t *cr, Viewer *v)
         if (v->drag == DRAG_WIRE && node == v->drag_node)
             lit_port = OUTPUT;
         node_corner(v, node, &x, &y);
-        draw_node(cr, area, x, y, node == v->lit && v->lit_port == BODY, lit_port, 1);
+        Look look = node == v->picked_node                    ? LOOK_PICKED
+                    : node == v->lit && v->lit_port == BODY ? LOOK_LIT
+                                                            : LOOK_PLAIN;
+        draw_node(cr, area, x, y, look, lit_port, 1);
     }
     /* The wire being pulled out ends at the pointer, or in the input it would go into. It
      * passes over the nodes, but not over the dots at its ends. */
@@ -579,7 +611,7 @@ static gboolean on_draw(GtkWidget *area, cairo_t *cr, Viewer *v)
         cairo_clip(cr);
         for (int edges = 1; edges >= 0; edges--) {
             wire_path(cr, x0, y0, x1, y1, top, bottom);
-            stroke_wires(cr, WIRE_PLAIN, edges);
+            stroke_wires(cr, LOOK_PLAIN, edges);
         }
         cairo_restore(cr);
     }
@@ -641,12 +673,13 @@ static gboolean on_button_press(GtkWidget *area, GdkEventButton *e, Viewer *v)
     v->grab_y = (e->y - v->oy) / s;
 
     /* The left button on a node's output dot pulls a wire out of it. Anywhere else on a
-     * node it moves that node, held by the spot that was pressed. On a wire it picks that
-     * wire, and anywhere else it leaves none picked. */
+     * node it picks that node and moves it, held by the spot that was pressed. On a wire
+     * it picks that wire. Whatever was picked before no longer is. */
     int part;
     Node *node = e->button == GDK_BUTTON_PRIMARY ? node_at(v, e->x, e->y, &part) : NULL;
     if (e->button == GDK_BUTTON_PRIMARY) {
         v->picked = node ? (Wire){ NULL, 0 } : wire_at(v, e->x, e->y);
+        v->picked_node = node && part != OUTPUT ? node : NULL;
         if (v->picked.node)
             v->drag = DRAG_PICK;
     }
@@ -811,7 +844,8 @@ static gboolean on_palette_draw(GtkWidget *palette, cairo_t *cr, Viewer *v)
     pango_cairo_show_layout(cr, title);
     g_object_unref(title);
 
-    draw_node(cr, palette, ITEM_X, ITEM_Y, v->item_hover || v->placing, BODY, 1);
+    Look look = v->item_hover || v->placing ? LOOK_LIT : LOOK_PLAIN;
+    draw_node(cr, palette, ITEM_X, ITEM_Y, look, BODY, 1);
     draw_placing(cr, palette, v);
     return TRUE;
 }
@@ -875,7 +909,7 @@ static gboolean on_key_press(GtkWidget *window, GdkEventKey *e, Viewer *v)
     switch (e->keyval) {
     case GDK_KEY_Escape:
         /* Puts back a node that is being dragged, into the palette or to where it was,
-         * and a wire that is being pulled out. Failing those, leaves no wire picked. */
+         * and a wire that is being pulled out. Failing those, leaves nothing picked. */
         if (v->placing) {
             end_placing(v);
         } else if (v->drag == DRAG_NODE || v->drag == DRAG_WIRE) {
@@ -885,8 +919,9 @@ static gboolean on_key_press(GtkWidget *window, GdkEventKey *e, Viewer *v)
             }
             gtk_widget_queue_draw(v->area);
             end_drag(v);
-        } else if (v->picked.node) {
+        } else if (v->picked.node || v->picked_node) {
             v->picked.node = NULL;
+            v->picked_node = NULL;
             gtk_widget_queue_draw(v->area);
         } else {
             return FALSE;
@@ -895,13 +930,17 @@ static gboolean on_key_press(GtkWidget *window, GdkEventKey *e, Viewer *v)
     case GDK_KEY_Delete:
     case GDK_KEY_KP_Delete:
     case GDK_KEY_BackSpace:
-        /* Removes the wire that is picked. */
-        if (!v->picked.node)
+        /* Removes the wire or the node that is picked. */
+        if (v->picked.node) {
+            v->picked.node->in[v->picked.port] = NULL;
+            v->picked.node = NULL;
+            gtk_widget_queue_draw(v->area);
+            update_lit(v);
+        } else if (v->picked_node) {
+            remove_node(v, v->picked_node);
+        } else {
             return FALSE;
-        v->picked.node->in[v->picked.port] = NULL;
-        v->picked.node = NULL;
-        gtk_widget_queue_draw(v->area);
-        update_lit(v);
+        }
         return TRUE;
     case GDK_KEY_0:
     case GDK_KEY_KP_0:

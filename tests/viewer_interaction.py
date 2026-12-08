@@ -27,7 +27,8 @@ PALETTE_W = 152
 ITEM_X, ITEM_Y = 16 - PALETTE_W, 44  # the palette's node, in canvas coordinates
 NODE_W, NODE_H, NODE_RADIUS = 120, 40, 6
 NODE_EDGE = bytes((0x7A, 0x80, 0x8A))  # outline of a node on the canvas
-NODE_LIT = bytes((0xFF, 0xFF, 0xFF))  # its outline under the pointer and while it is dragged
+NODE_LIT = bytes((0xFF, 0xFF, 0xFF))  # its outline under the pointer
+NODE_PICKED = bytes((0xFF, 0xD1, 0x66))  # its outline once pressed, when Delete would remove it
 PORT_R = 5  # radius of the dots on a node's left and right edges
 OUTPUT = 2  # the number of a node's output dot, after its two inputs
 DOT = bytes((0xAE, 0xB4, 0xBF))
@@ -167,12 +168,18 @@ def outlines(rows, colour):
 
 def nodes_shown(rows):
     """Top-left corners, in order, of the nodes that nothing hides any of."""
-    return sorted(outlines(rows, NODE_EDGE) + outlines(rows, NODE_LIT))
+    looks = (NODE_EDGE, NODE_LIT, NODE_PICKED)
+    return sorted(corner for colour in looks for corner in outlines(rows, colour))
 
 
 def lit_shown(rows):
     """The same for the nodes that are lit."""
     return outlines(rows, NODE_LIT)
+
+
+def picked_shown(rows):
+    """The same for the nodes that are picked."""
+    return outlines(rows, NODE_PICKED)
 
 
 def node_box(corner):
@@ -233,6 +240,16 @@ def wire_look(rows, point):
     if r >= 0xF0 and b < 0x90:
         return "picked"
     return "plain" if min(r, g, b) >= 0xC0 else None
+
+
+def wire_into(rows, corner, port):
+    """Whether a wire arrives at an input dot of the node at a corner: something light just
+    left of the dot."""
+    x0, y0 = dot(corner, port)
+    around = [(x, y) for x in range(max(x0 - 9, 0), x0 - 2) for y in range(y0 - 9, y0 + 10)]
+    return any(
+        6 <= math.hypot(x - x0, y - y0) <= 9 and max(rows[y][x * 3 : x * 3 + 3]) >= 150 for x, y in around
+    )
 
 
 def ends_at(pixels, point, within=3):
@@ -487,14 +504,14 @@ def node_checks(win, cursor, a, b):
         win.move(*add(b, spot))
         xdo("mousedown", 1)
         cursor.expect("grabbing", "pressing a node")
-        win.wait_for([b], "pressing a node", lit_shown)
+        win.wait_for([b], "pressing a node", picked_shown)
         shows(a, b, what="pressing a node")
         win.move(*add(b, spot, halfway))
         shows(a, add(b, halfway), what=f"dragging a node by {spot}")
         b = add(b, travel)
         win.move(*add(b, spot))
         shows(a, b, what=f"dragging a node further by {spot}")
-        win.wait_for([b], "dragging a node", lit_shown)
+        win.wait_for([b], "dragging a node", picked_shown)
         cursor.expect("grabbing", "dragging a node")
         xdo("mouseup", 1)
         cursor.expect("grab", "after dragging a node")
@@ -567,7 +584,7 @@ def node_checks(win, cursor, a, b):
     win.move(*add(b, spot))
     xdo("mousedown", 1)
     xdo("click", "--repeat", 2, "--delay", 30, 4)
-    win.wait_for([b], "zooming with a node held", lit_shown)
+    win.wait_for([b], "zooming with a node held", picked_shown)
     assert win.zoom_percent() == round(ZOOM_STEP**2 * 100), win.zoom_percent()
     xdo("click", "--repeat", 2, "--delay", 30, 5)
     xdo("mouseup", 1)
@@ -853,6 +870,7 @@ def wire_pick_checks(win, cursor, wid, nodes):
 
     everything = [(a, b, 0), (b, c, 0), (b, c, 1), (source, target, 0)]
     win.move(*rest)
+    xdo("click", 1)  # leaves the node that was last moved no longer picked
     wires(*everything, what="before picking a wire")
     looks("plain", "plain", "plain", what="before picking a wire")
     before = win.settled()
@@ -952,6 +970,145 @@ def wire_pick_checks(win, cursor, wid, nodes):
     win.move(*rest)
     wires((a, b, 0), (b, c, 0), (source, target, 0), what="after wiring an input that lost its wire")
     looks("plain", None, "plain", what="after wiring an input that lost its wire")
+    return nodes
+
+
+def node_pick_checks(win, cursor, nodes):
+    """Pressing a node picks it, and Delete removes the picked node with its wires."""
+    a, b, c, source, target = nodes
+    rest = (300, 560)  # a place on the canvas with nothing near it
+    wire = wire_middle(b, c, 0)
+
+    def middle(corner):
+        return (corner[0] + NODE_W // 2, corner[1] + NODE_H // 2)
+
+    def picked(*corners, what):
+        win.wait_for(sorted(corners), what, picked_shown)
+
+    def shows(shown, *wires, what):
+        """Wait for these nodes, in these places, to be all there are, and these wires."""
+        win.wait_for(sorted(shown), what, nodes_shown)
+        win.wait_for(sorted(wires), what, lambda rows: wires_shown(rows, nodes))
+
+    def nothing_to_delete(what):
+        xdo("key", "Delete")
+        win.move(*rest)
+        win.wait_for(before, what, lambda rows: rows)
+
+    win.move(*rest)
+    shows(nodes, (a, b, 0), (b, c, 0), (source, target, 0), what="before picking a node")
+    picked(what="before picking a node")
+    before = win.settled()
+    assert wire_into(before, c, 0) and wire_into(before, target, 0) and not wire_into(before, c, 1)
+
+    # A node that is only lit under the pointer is not picked, and Delete leaves it alone.
+    win.move(*middle(b))
+    win.wait_for([b], "pointing at a node", lit_shown)
+    nothing_to_delete("after pressing Delete over a node that is not picked")
+
+    # A click picks the node, which stays picked when the pointer leaves.
+    win.move(*middle(b))
+    xdo("click", 1)
+    picked(b, what="after clicking a node")
+    win.move(*rest)
+    picked(b, what="after clicking a node and moving away")
+    assert nodes_shown(win.capture()) == sorted(nodes), "clicking a node moved one"
+
+    # A click on another node picks that one instead.
+    win.move(*middle(c))
+    xdo("click", 1)
+    picked(c, what="after clicking another node")
+
+    # Escape, or a click on the empty canvas, leaves none picked, and then Delete does nothing.
+    xdo("key", "Escape")
+    picked(what="after pressing Escape with a node picked")
+    nothing_to_delete("after pressing Delete with the node no longer picked")
+    win.move(*middle(b))
+    xdo("click", 1)
+    picked(b, what="after clicking a node again")
+    win.move(*rest)
+    xdo("click", 1)
+    picked(what="after clicking the empty canvas")
+    nothing_to_delete("after pressing Delete with nothing picked")
+
+    # Only one thing is picked: a node takes over from a wire, and a wire from a node.
+    win.move(*wire)
+    xdo("click", 1)
+    win.wait_for("picked", "after clicking a wire", lambda rows: wire_look(rows, wire))
+    win.move(*middle(b))
+    xdo("click", 1)
+    picked(b, what="after clicking a node with a wire picked")
+    win.move(*rest)
+    win.wait_for("plain", "after clicking a node with a wire picked", lambda rows: wire_look(rows, wire))
+    win.move(*wire)
+    xdo("click", 1)
+    win.move(*rest)
+    win.wait_for("picked", "after clicking a wire with a node picked", lambda rows: wire_look(rows, wire))
+    picked(what="after clicking a wire with a node picked")
+
+    # Pulling a wire out of a node's output does not pick the node.
+    win.drag(dot(c, OUTPUT), (c[0] + NODE_W + 60, c[1] + 80))
+    picked(what="after pulling a wire out of a node")
+    nothing_to_delete("after pressing Delete with a wire pulled out and dropped")
+
+    # Delete removes the picked node and the wires into it and out of it, and nothing else.
+    win.move(*middle(b))
+    xdo("click", 1)
+    picked(b, what="before deleting a node")
+    xdo("key", "Delete")
+    win.move(*rest)
+    shows([a, c, source, target], (source, target, 0), what="after deleting a node")
+    gone = win.settled()
+    assert not wire_from(gone, a), "the wire into the deleted node is still there"
+    assert wire_look(gone, wire) is None, "the wire out of the deleted node is still there"
+    assert not wire_into(gone, c, 0), "a wire still goes into the input the deleted node fed"
+    picked(what="after deleting a node")
+    xdo("key", "Delete")
+    assert win.settled() == gone, "a second Delete removed something"
+
+    # An input that lost its wire with the node takes a new one.
+    win.drag(dot(a, OUTPUT), dot(c, 0))
+    win.move(*rest)
+    shows([a, c, source, target], (a, c, 0), (source, target, 0), what="after wiring to a freed input")
+
+    # A node that has been dragged is picked, and Backspace removes it as Delete does.
+    win.drag(middle(a), (middle(a)[0] - 20, middle(a)[1] + 60))
+    a = (a[0] - 20, a[1] + 60)
+    win.move(*rest)
+    picked(a, what="after dragging a node")
+    xdo("key", "BackSpace")
+    shows([c, source, target], (source, target, 0), what="after deleting a dragged node")
+    assert not wire_from(win.capture(), a), "the wire out of the deleted node is still there"
+
+    # Delete takes a node out of the hand that is dragging it, which then holds nothing.
+    win.move(*middle(c))
+    xdo("mousedown", 1)
+    win.move(middle(c)[0] + 30, middle(c)[1] + 30)
+    picked((c[0] + 30, c[1] + 30), what="dragging a node before deleting it")
+    xdo("key", "Delete")
+    shows([source, target], (source, target, 0), what="after deleting a node being dragged")
+    cursor.expect("grab", "after deleting a node being dragged")
+    held = win.settled()
+    win.move(middle(c)[0] - 40, middle(c)[1] + 10)
+    xdo("mouseup", 1)
+    win.move(*rest)
+    assert win.settled() == held, "something moved after the dragged node was deleted"
+
+    # Deleting the node a wire comes out of frees the input at the wire's other end.
+    win.move(*middle(source))
+    xdo("click", 1)
+    xdo("key", "Delete")
+    win.move(*rest)
+    shows([target], what="after deleting the node a wire comes out of")
+    alone = win.capture()
+    assert not wire_from(alone, source), "the wire out of the deleted node is still there"
+    assert not wire_into(alone, target, 0), "a wire still goes into the input the deleted node fed"
+    fresh = (300, 70)
+    win.drag((ITEM_X + 30, ITEM_Y + 12), (fresh[0] + 30, fresh[1] + 12))
+    win.drag(dot(fresh, OUTPUT), dot(target, 0))
+    win.move(*rest)
+    nodes[:] = [fresh, target]
+    shows(nodes, (fresh, target, 0), what="after wiring a new node to the freed input")
 
 
 def main():
@@ -1117,7 +1274,8 @@ def main():
         win.wait_for_bounds(fitted, what="after double-clicking the image")
 
         node_checks(win, cursor, *palette_checks(win, cursor, opened))
-        wire_pick_checks(win, cursor, wid, wire_shape_checks(win, *wire_checks(win, cursor)))
+        nodes = wire_shape_checks(win, *wire_checks(win, cursor))
+        node_pick_checks(win, cursor, wire_pick_checks(win, cursor, wid, nodes))
 
         assert viewer.poll() is None, "viewer exited"
     finally:
