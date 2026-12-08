@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Drives the viewer with real pointer input and checks what it draws and which cursor it shows.
+"""Drives the viewer and its node palette with real pointer input and checks what they draw
+and which cursor they show.
 
 Run through `make test`, which supplies a headless X display.
 """
@@ -22,6 +23,15 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 IMAGE = os.path.join(ROOT, "fixtures", "still.png")
 IMAGE_W, IMAGE_H = 144, 96
 ZOOM_STEP = 1.2
+PALETTE_W = 152
+ITEM_X, ITEM_Y = 16 - PALETTE_W, 44  # the palette's node, in canvas coordinates
+NODE_W, NODE_H, NODE_RADIUS = 120, 40, 6
+NODE_EDGE = bytes((0x7A, 0x80, 0x8A))  # outline of a node on the canvas
+NODE_LIT = bytes((0xFF, 0xFF, 0xFF))  # its outline under the pointer and while it is dragged
+PORT_R = 5  # radius of the dots on a node's left and right edges
+OUTPUT = 2  # the number of a node's output dot, after its two inputs
+DOT = bytes((0xAE, 0xB4, 0xBF))
+DOT_LIT = bytes((0xFF, 0xD1, 0x66))  # a dot that a wire would come out of or go into
 
 
 def xdo(*args):
@@ -73,6 +83,13 @@ class Cursor:
                 raise AssertionError(f"{what}: expected cursor {hand!r}, found {name!r}")
             time.sleep(0.02)
 
+    def expect_plain(self, what):
+        """Neither hand is showing."""
+        deadline = time.monotonic() + 2
+        while self.name() in ("grab", "grabbing"):
+            assert time.monotonic() < deadline, f"{what}: found cursor {self.name()!r}"
+            time.sleep(0.02)
+
 
 def rgb_rows(pixbuf):
     data, stride, n = pixbuf.get_pixels(), pixbuf.get_rowstride(), pixbuf.get_n_channels()
@@ -102,15 +119,151 @@ def assert_shows(rows, source, background, ox, oy, zoom, what):
     assert background not in corners, f"{what}: background shows in a window corner"
 
 
+def changed_bounds(rows, before):
+    """Rectangle (left, top, right, bottom) of the pixels that differ between two captures."""
+    left, top, right, bottom = len(rows[0]) // 3, None, 0, None
+    for y, (row, old) in enumerate(zip(rows, before)):
+        if row == old:
+            continue
+        top = y if top is None else top
+        bottom = y + 1
+        changed = [
+            x for x in range(len(row) // 3) if row[x * 3 : x * 3 + 3] != old[x * 3 : x * 3 + 3]
+        ]
+        left, right = min(left, changed[0]), max(right, changed[-1] + 1)
+    return None if top is None else (left, top, right, bottom)
+
+
+def outlines(rows, colour):
+    """Top-left corners of the node outlines of one colour that show in full."""
+    w = len(rows[0]) // 3
+    straight = NODE_W - 2 * NODE_RADIUS
+
+    def edge(x, y):
+        return rows[y][x * 3 : x * 3 + 3] == colour
+
+    found = []
+    for y in range(len(rows) - NODE_H + 1):
+        at = 0
+        while (at := rows[y].find(colour, at)) >= 0:
+            if at % 3:
+                at += 1
+                continue
+            start = end = at // 3
+            while end < w and edge(end, y):
+                end += 1
+            at = end * 3
+            # The straight run along the top of an outline, with the rest of it around.
+            if abs(end - start - straight) > 2 or edge(start + 2, y + 1):
+                continue
+            if not all(edge(x, y + NODE_H - 1) for x in range(start + 2, end - 2)):
+                continue
+            # The dots leave the middle of the left edge and the top of the right edge bare.
+            for x in range(max(start - NODE_RADIUS - 2, 0), min(start, w - NODE_W + 1)):
+                if edge(x, y + NODE_H // 2) and edge(x + NODE_W - 1, y + NODE_RADIUS + 2):
+                    found.append((x, y))
+    return found
+
+
+def nodes_shown(rows):
+    """Top-left corners, in order, of the nodes that nothing hides any of."""
+    return sorted(outlines(rows, NODE_EDGE) + outlines(rows, NODE_LIT))
+
+
+def lit_shown(rows):
+    """The same for the nodes that are lit."""
+    return outlines(rows, NODE_LIT)
+
+
+def node_box(corner):
+    """Rectangle (left, top, right, bottom) that the node at a corner is drawn in, dots and all."""
+    return (corner[0] - PORT_R, corner[1], corner[0] + NODE_W + PORT_R, corner[1] + NODE_H)
+
+
+def dot(corner, port):
+    """The pixel at the centre of one of the dots of the node at a corner."""
+    if port == OUTPUT:
+        return (corner[0] + NODE_W, corner[1] + NODE_H // 2)
+    return (corner[0], corner[1] + 12 + 16 * port)
+
+
+def dot_colour(rows, corner, port):
+    """The colour of a dot, taken beside its centre where no wire covers it."""
+    x, y = dot(corner, port)
+    x += -3 if port == OUTPUT else 2
+    return rows[y + 1][x * 3 : x * 3 + 3]
+
+
+def wire_from(rows, corner):
+    """The pixels of the wires that leave the output dot of the node at a corner: everything
+    light that is joined to what is light just right of the dot."""
+    w, h = len(rows[0]) // 3, len(rows)
+    x0, y0 = dot(corner, OUTPUT)
+
+    def light(x, y):
+        return 0 <= x < w and 0 <= y < h and max(rows[y][x * 3 : x * 3 + 3]) >= 150
+
+    around = [(x, y) for x in range(x0 + 1, x0 + 10) for y in range(y0 - 9, y0 + 10)]
+    todo = [(x, y) for x, y in around if 6 <= math.hypot(x - x0, y - y0) <= 9 and light(x, y)]
+    found = set(todo)
+    while todo:
+        x, y = todo.pop()
+        for near in ((x + i, y + j) for i in (-1, 0, 1) for j in (-1, 0, 1)):
+            if near not in found and light(*near):
+                found.add(near)
+                todo.append(near)
+    return found
+
+
+def wire_middle(source, target, port):
+    """The middle of the wire from the output of the node at one corner across to an input
+    of a node further right."""
+    (x0, y0), (x1, y1) = dot(source, OUTPUT), dot(target, port)
+    return ((x0 + x1) // 2, (y0 + y1) // 2)
+
+
+def wire_look(rows, point):
+    """How the wire through a point is drawn: "plain", "lit" as under the pointer, or
+    "picked". None if no wire is there."""
+    x0, y0 = point
+    near = [rows[y][x * 3 : x * 3 + 3] for y in range(y0 - 2, y0 + 3) for x in range(x0 - 2, x0 + 3)]
+    r, g, b = max(near, key=sum)
+    if min(r, g, b) >= 0xF5:
+        return "lit"
+    if r >= 0xF0 and b < 0x90:
+        return "picked"
+    return "plain" if min(r, g, b) >= 0xC0 else None
+
+
+def ends_at(pixels, point, within=3):
+    """Whether any of a wire's pixels are at a point."""
+    return any(math.hypot(x - point[0], y - point[1]) <= within for x, y in pixels)
+
+
+def wires_shown(rows, nodes):
+    """The wires between the nodes at some corners, each as (source, target, input)."""
+    found = []
+    for source in nodes:
+        pixels = wire_from(rows, source)
+        for target in nodes:
+            for port in (0, 1):
+                if target != source and ends_at(pixels, dot(target, port), within=PORT_R + 3):
+                    found.append((source, target, port))
+    return sorted(found)
+
+
 class Window:
+    """The viewer's window. Positions are relative to the canvas, which lies right of the
+    palette, and x, y, w and h are the canvas's own."""
+
     def __init__(self, wid):
         self.wid = wid
         self.background = None  # known once the opening view has been checked
         geo = dict(
             line.split("=") for line in xdo("getwindowgeometry", "--shell", wid).splitlines()
         )
-        self.x, self.y = int(geo["X"]), int(geo["Y"])
-        self.w, self.h = int(geo["WIDTH"]), int(geo["HEIGHT"])
+        self.x, self.y = int(geo["X"]) + PALETTE_W, int(geo["Y"])
+        self.w, self.h = int(geo["WIDTH"]) - PALETTE_W, int(geo["HEIGHT"])
 
     def zoom_percent(self):
         return int(re.search(r"(\d+)%$", xdo("getwindowname", self.wid)).group(1))
@@ -135,12 +288,14 @@ class Window:
         self.move(*at)
         xdo("click", "--repeat", abs(notches), "--delay", 30, 4 if notches > 0 else 5)
 
-    def capture(self):
-        """The window's pixels as rows of (r, g, b) bytes."""
+    def capture(self, palette=False):
+        """The canvas's pixels as rows of (r, g, b) bytes, or the palette's."""
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "shot.png")
             subprocess.run(["scrot", "-o", path], check=True, capture_output=True)
             shot = GdkPixbuf.Pixbuf.new_from_file(path)
+        if palette:
+            return rgb_rows(shot.new_subpixbuf(self.x - PALETTE_W, self.y, PALETTE_W, self.h))
         return rgb_rows(shot.new_subpixbuf(self.x, self.y, self.w, self.h))
 
     def image_bounds(self):
@@ -160,7 +315,7 @@ class Window:
         return None if top is None else (left, top, right, bottom)
 
     def settled(self):
-        """The window's pixels once it has stopped redrawing."""
+        """The canvas's pixels once it has stopped redrawing."""
         deadline = time.monotonic() + 3
         rows = self.capture()
         while True:
@@ -171,6 +326,17 @@ class Window:
             assert time.monotonic() < deadline, "window keeps changing"
             rows = again
 
+    def wait_for(self, expected, what, check, palette=False):
+        """Capture until check(rows) gives the expected result."""
+        deadline = time.monotonic() + 3
+        while True:
+            found = check(self.capture(palette))
+            if found == expected:
+                return
+            if time.monotonic() > deadline:
+                raise AssertionError(f"{what}: expected {expected}, found {found}")
+            time.sleep(0.05)
+
     def wait_for_bounds(self, expected, tolerance=0, what=""):
         deadline = time.monotonic() + 3
         while True:
@@ -180,6 +346,612 @@ class Window:
             if time.monotonic() > deadline:
                 raise AssertionError(f"{what}: expected image at {expected}, found {bounds}")
             time.sleep(0.05)
+
+
+def palette_checks(win, cursor, opened):
+    """Blend nodes are dragged out of the palette and left on the canvas."""
+    left, top = opened[:2]
+    xdo("key", "1")
+    win.wait_for_bounds(opened, what="before using the palette")
+    hold = (30, 12)  # where on the node the pointer picks it up
+    pick = (ITEM_X + hold[0], ITEM_Y + hold[1])
+
+    def carry(*corners, release=True):
+        """Pick the palette's node up and take its top-left corner to each place in turn."""
+        points = [(x + hold[0], y + hold[1]) for x, y in corners]
+        if release:
+            win.drag(pick, *points)
+        else:
+            win.move(*pick)
+            xdo("mousedown", 1)
+            for point in points:
+                win.move(*point)
+
+    def changes(before, below=0):
+        """Check for wait_for: the bounds of what differs from before, from a row down."""
+        return lambda rows: changed_bounds(rows[below:], before[below:])
+
+    # The palette's node shows an open hand and the rest of the palette does not.
+    win.move(ITEM_X + 30, ITEM_Y + NODE_H + 30)
+    cursor.expect_plain("beside the palette's node")
+    empty, palette = win.settled(), win.capture(palette=True)
+    assert nodes_shown(empty) == []
+    win.move(*pick)
+    cursor.expect("grab", "over the palette's node")
+
+    # Picked up, the node follows the pointer by the spot it was taken by, under a fist.
+    first = (left + 12, top + 20)
+    carry(first, release=False)
+    cursor.expect("grabbing", "carrying a node")
+    win.wait_for(node_box(first), "carrying a node over the canvas", changes(empty))
+    assert nodes_shown(win.capture()) == [], "the node is on the canvas before it is let go"
+
+    # Crossing between the palette and the canvas, it shows in both.
+    win.move(hold[0] - 50, 300 + hold[1])
+    across = (0, 300, NODE_W - 50 + PORT_R, 300 + NODE_H)
+    win.wait_for(across, "carrying a node across the edge", changes(empty))
+    win.wait_for(
+        (PALETTE_W - 50 - PORT_R, 0, PALETTE_W, NODE_H),
+        "carrying a node across the edge, in the palette",
+        changes(palette, below=300),
+        palette=True,
+    )
+    cursor.expect("grabbing", "carrying a node over the palette")
+
+    # Let go over the canvas, it stays exactly where it was shown, on top of the image.
+    win.move(first[0] + hold[0], first[1] + hold[1])
+    xdo("mouseup", 1)
+    win.wait_for([first], "after dropping a node", nodes_shown)
+    win.wait_for([first], "the dropped node under the pointer", lit_shown)
+    cursor.expect("grab", "after dropping a node")
+    win.wait_for_bounds(opened, what="after dropping a node on the image")
+    win.wait_for(None, "the palette after dropping a node", changes(palette, below=300), palette=True)
+
+    # The node belongs to the canvas: it pans with the image.
+    dx, dy = 70, -40
+    win.drag((100, 100), (100 + dx, 100 + dy))
+    panned = (first[0] + dx, first[1] + dy)
+    win.wait_for([panned], "after panning under a node", nodes_shown)
+    win.wait_for_bounds(
+        tuple(v + (dx, dy)[i % 2] for i, v in enumerate(opened)), what="after panning under a node"
+    )
+
+    # Zooming keeps the node's size, and its centre on the same spot of the image.
+    pointer = (panned[0] + NODE_W + 40, panned[1] + NODE_H + 30)
+    size, factor = (NODE_W, NODE_H), ZOOM_STEP**3
+    zoomed = [
+        round(pointer[i] + (panned[i] + size[i] / 2 - pointer[i]) * factor - size[i] / 2) for i in range(2)
+    ]
+    win.scroll(pointer, 3)
+    win.wait_for(
+        [(0, 0)],
+        f"after zooming under a node, its distance from {zoomed}",
+        lambda rows: [(abs(x - zoomed[0]) // 2, abs(y - zoomed[1]) // 2) for x, y in nodes_shown(rows)],
+    )
+    win.scroll(pointer, -3)
+    win.wait_for([panned], "after zooming under a node and back", nodes_shown)
+
+    # A second node goes down beside the first, on the empty part of the canvas.
+    second = (60, 500)
+    carry(second)
+    win.wait_for([second, panned], "after dropping a second node", nodes_shown)
+    win.move(300, 200)
+    win.wait_for([], "pointing at the empty canvas", lit_shown)
+    both = win.settled()
+
+    # Let go over the palette, or outside the window, the node is put back.
+    carry((300, 200), (ITEM_X, ITEM_Y + 200))
+    win.move(300, 200)
+    cursor.expect("grab", "after putting a node back")
+    assert win.settled() == both, "a node dropped on the palette changed the canvas"
+    carry((300, 200), (300, win.h + 40))
+    win.move(300, 200)
+    assert win.settled() == both, "a node dropped outside the window changed the canvas"
+
+    # Escape puts it back too, and letting go afterwards leaves nothing.
+    carry((300, 200), release=False)
+    win.wait_for(node_box((300, 200)), "carrying a third node", changes(both))
+    xdo("key", "Escape")
+    win.wait_for(None, "after pressing Escape", changes(both))
+    win.move(320, 220)
+    xdo("mouseup", 1)
+    cursor.expect("grab", "after letting go of nothing")
+    assert win.settled() == both, "a node was dropped after Escape"
+    assert win.capture(palette=True)[300:] == palette[300:], "the palette is left changed"
+    return panned, second
+
+
+def node_checks(win, cursor, a, b):
+    """Nodes a and b on the canvas are dragged about, each held by the spot that was pressed."""
+
+    def add(point, *offsets):
+        return tuple(v + sum(offset[i] for offset in offsets) for i, v in enumerate(point))
+
+    def shows(*corners, what):
+        win.wait_for(sorted(corners), what, nodes_shown)
+
+    empty = (300, 200)  # a place on the canvas with no node or image
+    win.move(*empty)
+    before = win.settled()
+
+    # A node lights up under the pointer, which is an open hand there too.
+    win.move(*add(b, (60, 20)))
+    win.wait_for([b], "pointing at a node", lit_shown)
+    cursor.expect("grab", "pointing at a node")
+
+    # Pressed, it stays put. Dragged, it moves by the pointer's travel from whichever spot
+    # was pressed, lit and under a fist, and nothing else moves.
+    start = b
+    for spot, travel in (((8, 30), (150, -90)), ((112, 6), (-45, 25))):
+        halfway = (travel[0] // 2, travel[1] // 2)
+        win.move(*add(b, spot))
+        xdo("mousedown", 1)
+        cursor.expect("grabbing", "pressing a node")
+        win.wait_for([b], "pressing a node", lit_shown)
+        shows(a, b, what="pressing a node")
+        win.move(*add(b, spot, halfway))
+        shows(a, add(b, halfway), what=f"dragging a node by {spot}")
+        b = add(b, travel)
+        win.move(*add(b, spot))
+        shows(a, b, what=f"dragging a node further by {spot}")
+        win.wait_for([b], "dragging a node", lit_shown)
+        cursor.expect("grabbing", "dragging a node")
+        xdo("mouseup", 1)
+        cursor.expect("grab", "after dragging a node")
+        shows(a, b, what=f"after dragging a node by {spot}")
+    win.move(*empty)
+    moved = tuple((min, min, max, max)[i](node_box(start)[i], node_box(b)[i]) for i in range(4))
+    win.wait_for(moved, "all that moving a node changed", lambda rows: changed_bounds(rows, before))
+
+    # The empty canvas still pans, taking the nodes with the image.
+    pan = (20, 10)
+    drawn = win.image_bounds()
+    win.drag(empty, add(empty, pan))
+    shows(add(a, pan), add(b, pan), what="after panning beside the nodes")
+    win.wait_for_bounds(add(drawn[:2], pan) + add(drawn[2:], pan), what="after panning beside the nodes")
+    # So does the canvas that shows past a node's rounded corner.
+    win.drag(add(b, pan, (1, 1)), add(b, (1, 1)))
+    shows(a, b, what="after panning from a node's corner")
+    # And so does the middle button, even on a node.
+    win.move(*add(b, (60, 20)))
+    xdo("mousedown", 2)
+    win.move(*add(b, (60, 20), pan))
+    shows(add(a, pan), add(b, pan), what="panning with the middle button on a node")
+    win.move(*add(b, (60, 20)))
+    xdo("mouseup", 2)
+    win.wait_for_bounds(drawn, what="after panning back")
+
+    # A dragged node goes on top of the others. Pressing a node below brings that one up,
+    # and where two overlap it is the upper one that moves.
+    win.drag(add(b, (60, 20)), add(a, (100, 35)))
+    b = add(a, (40, 15))
+    shows(b, what="after dragging one node onto another")
+    win.move(*add(a, (10, 8)))
+    xdo("click", 1)
+    shows(a, what="after clicking the node underneath")
+    win.drag(add(a, (60, 25)), add(a, (60, -35)))
+    a = add(a, (0, -60))
+    shows(a, b, what="after dragging the upper of two nodes")
+
+    # The spot a node is held by stops at the canvas's edge, and is back under the pointer
+    # when the pointer returns.
+    spot = (30, 12)
+    win.move(*add(b, spot))
+    xdo("mousedown", 1)
+    win.move(-80, 400)
+    shows(a, what="a node held past the edge")
+    win.move(200, 450)
+    shows(a, (200 - spot[0], 450 - spot[1]), what="a node brought back from the edge")
+    win.move(-80, 400)
+    xdo("mouseup", 1)
+    shows(a, what="a node left at the edge")
+    # Left there, it is picked up by the part that still shows.
+    b = (-spot[0], 400 - spot[1])
+    win.drag(add(b, (50, 12)), add(b, (150, 32)))
+    b = add(b, (100, 20))
+    shows(a, b, what="after dragging a node in from the edge")
+
+    # Escape puts a dragged node back where it was.
+    win.move(*add(b, spot))
+    xdo("mousedown", 1)
+    win.move(*add(b, spot, (90, -60)))
+    shows(a, add(b, (90, -60)), what="dragging a node before Escape")
+    xdo("key", "Escape")
+    shows(a, b, what="after pressing Escape on a dragged node")
+    cursor.expect("grab", "after pressing Escape on a dragged node")
+    win.move(*add(b, spot, (120, -80)))
+    xdo("mouseup", 1)
+    shows(a, b, what="after letting go of a node put back")
+
+    # Zooming with a node in hand leaves it in the hand.
+    win.move(*add(b, spot))
+    xdo("mousedown", 1)
+    xdo("click", "--repeat", 2, "--delay", 30, 4)
+    win.wait_for([b], "zooming with a node held", lit_shown)
+    assert win.zoom_percent() == round(ZOOM_STEP**2 * 100), win.zoom_percent()
+    xdo("click", "--repeat", 2, "--delay", 30, 5)
+    xdo("mouseup", 1)
+    shows(a, b, what="after zooming with a node held")
+
+    # Double-clicking fits the window from the empty canvas, as before, and not from a node.
+    win.move(*add(b, (80, 28)))  # away from the last press, which would make this a triple click
+    xdo("click", "--repeat", 2, "--delay", 60, 1)
+    win.settled()
+    shows(a, b, what="after double-clicking a node")
+    assert win.zoom_percent() == 100, win.zoom_percent()
+    win.move(*empty)
+    xdo("click", "--repeat", 2, "--delay", 60, 1)
+    win.settled()
+    assert win.zoom_percent() > 100, win.zoom_percent()
+
+
+def wire_checks(win, cursor):
+    """Wires are pulled from one node's output dot into another's input and stay attached."""
+
+    def move_node(start, end):
+        win.drag((start[0] + 60, start[1] + 20), (end[0] + 60, end[1] + 20))
+        win.move(*rest)
+
+    def pull(source, *points):
+        """Drag from the output dot of the node at a corner through each point."""
+        win.drag(dot(source, OUTPUT), *points)
+        win.move(*rest)
+
+    def wires(*expected, what, nodes=None):
+        win.wait_for(sorted(expected), what, lambda rows: wires_shown(rows, nodes or [a, b, c]))
+
+    # Three nodes at actual size, where no wire between them will cross the image or another.
+    xdo("key", "1")
+    a, b, c = (60, 60), (300, 130), (620, 430)
+    rest = (300, 560)  # a place on the canvas with nothing near it
+    was_a, was_b = nodes_shown(win.settled())
+    move_node(was_a, a)
+    move_node(was_b, b)
+    win.drag((ITEM_X + 30, ITEM_Y + 12), (c[0] + 30, c[1] + 12))
+    win.move(*rest)
+    win.wait_for([a, b, c], "before wiring", nodes_shown)
+    wires(what="before wiring")
+
+    # An output dot lights up under the pointer, which is a cross there, and the node does not.
+    win.move(*dot(a, OUTPUT))
+    win.wait_for(DOT_LIT, "pointing at an output dot", lambda rows: dot_colour(rows, a, OUTPUT))
+    cursor.expect("crosshair", "pointing at an output dot")
+    assert lit_shown(win.capture()) == [], "the node is lit as well as its output dot"
+
+    # Dragged from there, a wire follows the pointer and nothing else moves.
+    xdo("mousedown", 1)
+    win.move(200, 100)
+    win.move(240, 200)
+    win.wait_for(True, "pulling a wire out", lambda rows: ends_at(wire_from(rows, a), (240, 200)))
+    cursor.expect("crosshair", "pulling a wire out")
+    pulling = win.capture()
+    assert nodes_shown(pulling) == [a, b, c], "pulling a wire out moved something"
+    assert dot_colour(pulling, a, OUTPUT) == DOT_LIT, "the dot the wire comes from is not lit"
+
+    # Near another node's input the wire goes into that dot, which lights up.
+    x, y = dot(b, 0)
+    win.move(x - 5, y + 6)
+    win.wait_for(DOT_LIT, "a wire near an input", lambda rows: dot_colour(rows, b, 0))
+    wires((a, b, 0), what="a wire near an input")
+    assert ends_at(wire_from(win.capture(), a), (x - 7, y), within=1), "the wire misses the dot"
+
+    # Let go, it stays there.
+    xdo("mouseup", 1)
+    cursor.expect("grab", "after wiring")
+    win.move(*rest)
+    wires((a, b, 0), what="after wiring")
+    wired = win.capture()
+    assert dot_colour(wired, b, 0) == DOT and dot_colour(wired, a, OUTPUT) == DOT
+
+    # The wire stays attached while either node is moved, and when the canvas is.
+    win.move(b[0] + 60, b[1] + 20)
+    xdo("mousedown", 1)
+    win.move(280, 300)
+    b = (220, 280)
+    wires((a, b, 0), what="while moving the node a wire goes into")
+    b = (250, 420)
+    win.move(b[0] + 60, b[1] + 20)
+    xdo("mouseup", 1)
+    win.move(*rest)
+    wires((a, b, 0), what="after moving the node a wire goes into")
+    move_node(a, (100, 300))
+    a = (100, 300)
+    wires((a, b, 0), what="after moving the node a wire comes out of")
+    win.drag(rest, (rest[0] + 30, rest[1] + 20))
+    panned = [(x + 30, y + 20) for x, y in (a, b, c)]
+    wires((panned[0], panned[1], 0), what="after panning under a wire", nodes=panned)
+    win.drag((rest[0] + 30, rest[1] + 20), rest)
+    wires((a, b, 0), what="after panning back under a wire")
+    before = win.settled()
+
+    # Let go anywhere but on an input of another node, the wire is gone.
+    pull(c, (500, 520))
+    assert win.settled() == before, "a wire dropped on the empty canvas changed something"
+    pull(c, dot(c, 0))
+    assert win.settled() == before, "a wire dropped on its own node changed something"
+    pull(c, (b[0] + 60, b[1] + 20))
+    assert win.settled() == before, "a wire dropped on the middle of a node changed something"
+
+    # A wire cannot go round in a circle: b's output is refused by a, whose output b takes in.
+    win.move(*dot(b, OUTPUT))
+    xdo("mousedown", 1)
+    win.move(300, 350)
+    win.move(*dot(a, 1))
+    at_a = lambda rows: ends_at(wire_from(rows, b), dot(a, 1), within=PORT_R + 3)  # noqa: E731
+    win.wait_for(True, "pulling a wire back to where it would loop", at_a)
+    assert dot_colour(win.capture(), a, 1) == DOT, "an input lights up for a wire that would loop"
+    xdo("mouseup", 1)
+    win.move(*rest)
+    assert win.settled() == before, "a wire that would loop was made"
+
+    # Escape drops a wire that is being pulled.
+    win.move(*dot(b, OUTPUT))
+    xdo("mousedown", 1)
+    win.move(500, 520)
+    win.move(*dot(c, 1))
+    wires((a, b, 0), (b, c, 1), what="pulling a wire before Escape")
+    xdo("key", "Escape")
+    wires((a, b, 0), what="after pressing Escape on a wire")
+    cursor.expect("grab", "after pressing Escape on a wire")
+    xdo("mouseup", 1)
+    win.move(*rest)
+    assert win.settled() == before, "a wire was made after Escape"
+
+    # One output feeds as many inputs as are wired to it.
+    pull(a, dot(c, 0))
+    wires((a, b, 0), (a, c, 0), what="after wiring one output twice")
+    pull(b, dot(c, 1))
+    wires((a, b, 0), (a, c, 0), (b, c, 1), what="after wiring three nodes together")
+
+    # An input holds one wire: a new one takes the place of the old.
+    pull(b, dot(c, 0))
+    wires((a, b, 0), (b, c, 0), (b, c, 1), what="after wiring to an input that had a wire")
+
+    # A drag from an input dot moves the node, as from the rest of it.
+    win.drag(dot(c, 0), (dot(c, 0)[0] + 20, dot(c, 0)[1] + 10))
+    win.move(*rest)
+    c = (c[0] + 20, c[1] + 10)
+    win.wait_for([a, b, c], "after dragging a node by an input dot", nodes_shown)
+    wires((a, b, 0), (b, c, 0), (b, c, 1), what="after dragging a node by an input dot")
+    return a, b, c
+
+
+def wire_shape_checks(win, a, b, c):
+    """A wire to an input further left goes round rather than folding back along itself."""
+    rest = (300, 560)  # a place on the canvas with nothing near it
+    room, below = 20, 16  # WIRE_ROOM and WIRE_BELOW
+
+    def extent(source, left=0, right=None):
+        """Check for wait_for: the rectangle (left, top, right, bottom) around the wires from
+        a node's output, or around the part of them between two columns."""
+
+        def measure(rows):
+            pixels = [(x, y) for x, y in wire_from(rows, source) if left <= x < (right or win.w)]
+            xs, ys = [x for x, y in pixels], [y for x, y in pixels]
+            return (min(xs), min(ys), max(xs) + 1, max(ys) + 1) if pixels else None
+
+        return measure
+
+    def about(*expected, slack=3):
+        """Stands for any rectangle within a few pixels of the expected one. None in the
+        expected one stands for any value."""
+
+        class About:
+            def __eq__(self, found):
+                pairs = zip(found or (), expected)
+                return bool(found) and all(e is None or abs(f - e) <= slack for f, e in pairs)
+
+            def __repr__(self):
+                return f"about {expected}"
+
+        return About()
+
+    # A wire to an input further right goes straight across, between the heights of its ends.
+    top, bottom = dot(b, OUTPUT)[1], dot(c, 1)[1]
+    straight = about(None, top, None, bottom, slack=PORT_R + 1)
+    win.wait_for(straight, "the wires to the right", extent(b))
+
+    # Two more nodes side by side, the output of the right one level with an input of the left.
+    target, source = (60, 100), (420, 92)
+    start, end = dot(source, OUTPUT), dot(target, 0)
+    assert start[1] == end[1]
+    for corner in (target, source):
+        win.drag((ITEM_X + 30, ITEM_Y + 12), (corner[0] + 30, corner[1] + 12))
+    win.drag(start, end)
+    win.move(*rest)
+    attached = lambda rows: wires_shown(rows, [source, target])  # noqa: E731
+    win.wait_for([(source, target, 0)], "after wiring to the left", attached)
+
+    # The wire bows out below the two nodes. It turns round to the right of the output and
+    # to the left of the input, by half the distance down, and hides behind neither node.
+    level = target[1] + NODE_H + below
+    turn = (level - start[1]) // 2
+    round_both = about(end[0] - turn, None, start[0] + turn, level)
+    win.wait_for(round_both, "the wire between level nodes", extent(source))
+    gap = (target[0] + NODE_W + PORT_R, source[0] - PORT_R)
+    win.wait_for(about(gap[0], level, gap[1], level), "the wire between level nodes", extent(source, *gap))
+
+    # Moved, the left node still has the wire come round below it while there is no room
+    # between the two.
+    lower = source[1] + NODE_H + room - 12 - target[1]  # where room for the wire opens up
+    win.move(target[0] + 60, target[1] + 20)
+    xdo("mousedown", 1)
+    win.move(target[0] + 60, target[1] + 40)
+    win.move(target[0] + 60, target[1] + 20 + lower)
+    level += lower
+    across = about(gap[0], level, gap[1], level)
+    win.wait_for(across, "the wire to a node a little lower", extent(source, *gap))
+
+    # Once there is room, the wire passes between the two instead of going round them.
+    target = (target[0], target[1] + lower + 12)
+    win.move(target[0] + 60, target[1] + 20)
+    level = (source[1] + NODE_H + target[1]) // 2
+    win.wait_for(about(gap[0], level, gap[1], level), "the wire to a node clear below", extent(source, *gap))
+    xdo("mouseup", 1)
+    win.move(*rest)
+    end = dot(target, 0)
+    win.wait_for([(source, target, 0)], "after moving a node clear of the other", attached)
+    turns = ((level - start[1]) // 2, (end[1] - level) // 2)
+    win.wait_for(
+        about(end[0] - turns[1], start[1], start[0] + turns[0], end[1], slack=PORT_R + 1),
+        "the wire to a node clear below",
+        extent(source),
+    )
+
+    # The same holds for a node clear above, which the wire reaches from underneath.
+    win.drag((target[0] + 60, target[1] + 20), (target[0] + 60, 30), (target[0] + 60, 24))
+    win.move(*rest)
+    target = (target[0], 4)
+    end = dot(target, 0)
+    win.wait_for([(source, target, 0)], "after moving a node clear above the other", attached)
+    level = (target[1] + NODE_H + source[1]) // 2
+    win.wait_for(about(gap[0], level, gap[1], level), "the wire to a node clear above", extent(source, *gap))
+
+    # The wire does not jump round as soon as the input passes the output. Just past, it
+    # still goes straight across, with only the bends of a wire that does.
+    win.drag((source[0] + 60, source[1] + 20), (200, 200), (12, 200))
+    win.move(*rest)
+    source = (-48, 180)
+    start = dot(source, OUTPUT)
+    assert 0 < start[0] - end[0] < 24
+    level = (target[1] + NODE_H + source[1]) // 2
+    turns = ((start[1] - level) // 2, (level - end[1]) // 2)
+    win.wait_for([(source, target, 0)], "after moving a node just across the other", attached)
+    found = extent(source)(win.capture())
+    assert end[0] - turns[1] // 2 < found[0], f"the wire reaches left to {found[0]}"
+    assert found[2] < start[0] + turns[0] // 2, f"the wire reaches right to {found[2]}"
+
+    # A little further past it is part of the way round, still joined to both and no wider
+    # than when it has gone all the way.
+    win.drag((12, 200), (60, 200))
+    win.move(*rest)
+    source = (0, 180)
+    start = dot(source, OUTPUT)
+    assert 24 < start[0] - end[0] < 88
+    win.wait_for([(source, target, 0)], "after moving a node across the other", attached)
+    found = extent(source)(win.capture())
+    assert end[0] - turns[1] - 3 <= found[0], f"the wire reaches left to {found[0]}"
+    assert found[2] <= start[0] + turns[0] + 3, f"the wire reaches right to {found[2]}"
+    assert end[1] - PORT_R <= found[1] and found[3] <= start[1] + PORT_R + 1, found
+    return [a, b, c, source, target]
+
+
+def wire_pick_checks(win, cursor, wid, nodes):
+    """A wire lights up under the pointer, a click picks it, and Delete removes the picked one."""
+    a, b, c, source, target = nodes
+    rest = (300, 560)  # a place on the canvas with nothing near it
+    upper, lower, other = wire_middle(b, c, 0), wire_middle(b, c, 1), wire_middle(a, b, 0)
+    assert lower[1] - upper[1] == 8  # two wires that run side by side
+
+    def looks(*expected, what):
+        """Wait for the upper, lower and other wires to be drawn as expected."""
+        found = lambda rows: tuple(wire_look(rows, at) for at in (upper, lower, other))  # noqa: E731
+        win.wait_for(expected, what, found)
+
+    def wires(*expected, what):
+        win.wait_for(sorted(expected), what, lambda rows: wires_shown(rows, nodes))
+
+    everything = [(a, b, 0), (b, c, 0), (b, c, 1), (source, target, 0)]
+    win.move(*rest)
+    wires(*everything, what="before picking a wire")
+    looks("plain", "plain", "plain", what="before picking a wire")
+    before = win.settled()
+
+    # A wire lights up when the pointer is on it or a few pixels to the side, under a
+    # pointing hand, and no longer does when the pointer leaves.
+    win.move(*upper)
+    looks("lit", "plain", "plain", what="pointing at a wire")
+    cursor.expect("pointer", "pointing at a wire")
+    win.move(lower[0], lower[1] + 5)
+    looks("plain", "lit", "plain", what="pointing beside a wire")
+    cursor.expect("pointer", "pointing beside a wire")
+    win.move(lower[0], lower[1] + 12)
+    looks("plain", "plain", "plain", what="pointing well beside a wire")
+    cursor.expect("grab", "pointing well beside a wire")
+    # Between two wires it is the nearer one.
+    win.move(upper[0], upper[1] + 3)
+    looks("lit", "plain", "plain", what="pointing between two wires, nearer the upper")
+    win.move(lower[0], lower[1] - 3)
+    looks("plain", "lit", "plain", what="pointing between two wires, nearer the lower")
+
+    # A click picks the wire, which stays picked when the pointer leaves.
+    xdo("click", 1)
+    win.move(*rest)
+    looks("plain", "picked", "plain", what="after clicking a wire")
+    cursor.expect("grab", "after clicking a wire")
+    assert nodes_shown(win.capture()) == sorted(nodes), "clicking a wire moved a node"
+
+    # Another wire still lights up, and a click on it picks that one instead.
+    win.move(*other)
+    looks("plain", "picked", "lit", what="pointing at a wire while another is picked")
+    xdo("click", 1)
+    win.move(*rest)
+    looks("plain", "plain", "picked", what="after clicking another wire")
+
+    # Escape, or a click on the empty canvas, leaves none picked, and then Delete does nothing.
+    xdo("windowfocus", "--sync", wid)
+    xdo("key", "Escape")
+    looks("plain", "plain", "plain", what="after pressing Escape with a wire picked")
+    xdo("key", "Delete")
+    win.move(*other)
+    xdo("click", 1)
+    win.move(*rest)
+    looks("plain", "plain", "picked", what="after clicking a wire again")
+    xdo("click", 1)
+    looks("plain", "plain", "plain", what="after clicking the empty canvas")
+    xdo("key", "Delete")
+    assert win.settled() == before, "Delete removed something with no wire picked"
+    # That holds for a wire that is only lit, too.
+    win.move(*upper)
+    looks("lit", "plain", "plain", what="pointing at a wire with none picked")
+    xdo("key", "Delete")
+    win.move(*rest)
+    win.wait_for(before, "after pressing Delete over a wire that is not picked", lambda rows: rows)
+
+    # A drag that starts on a wire picks it and moves nothing, and a double-click on one
+    # does not fit the window.
+    win.drag(upper, (upper[0] + 40, upper[1] + 60))
+    win.move(*rest)
+    looks("picked", "plain", "plain", what="after dragging from a wire")
+    wires(*everything, what="after dragging from a wire")
+    win.move(*upper)
+    xdo("click", "--repeat", 2, "--delay", 60, 1)
+    win.move(*rest)
+    looks("picked", "plain", "plain", what="after double-clicking a wire")
+    assert win.zoom_percent() == 100, win.zoom_percent()
+    xdo("key", "Escape")
+    win.wait_for(before, "after picking wires and letting them go", lambda rows: rows)
+
+    # Delete removes the picked wire and nothing else.
+    win.move(*lower)
+    xdo("click", 1)
+    win.move(*rest)
+    looks("plain", "picked", "plain", what="before deleting a wire")
+    xdo("key", "Delete")
+    looks("plain", None, "plain", what="after deleting a wire")
+    wires((a, b, 0), (b, c, 0), (source, target, 0), what="after deleting a wire")
+    assert nodes_shown(win.capture()) == sorted(nodes), "deleting a wire moved a node"
+    # With it gone nothing is picked, so Delete again does nothing, and nothing lights up
+    # where it was.
+    after = win.settled()
+    xdo("key", "Delete")
+    win.move(lower[0], lower[1] + 2)
+    cursor.expect("grab", "pointing where a wire was")
+    assert win.settled() == after, "a second Delete removed something"
+    win.move(*rest)
+
+    # Backspace does the same.
+    win.move(*other)
+    xdo("click", 1)
+    xdo("key", "BackSpace")
+    win.move(*rest)
+    wires((b, c, 0), (source, target, 0), what="after deleting a wire with Backspace")
+
+    # An input that has lost its wire takes a new one.
+    win.drag(dot(a, OUTPUT), dot(b, 0))
+    win.move(*rest)
+    wires((a, b, 0), (b, c, 0), (source, target, 0), what="after wiring an input that lost its wire")
+    looks("plain", None, "plain", what="after wiring an input that lost its wire")
 
 
 def main():
@@ -343,6 +1115,9 @@ def main():
         cursor.expect("grab", "over the image in the corner")
         xdo("click", "--repeat", 2, "--delay", 60, 1)
         win.wait_for_bounds(fitted, what="after double-clicking the image")
+
+        node_checks(win, cursor, *palette_checks(win, cursor, opened))
+        wire_pick_checks(win, cursor, wid, wire_shape_checks(win, *wire_checks(win, cursor)))
 
         assert viewer.poll() is None, "viewer exited"
     finally:

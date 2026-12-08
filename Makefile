@@ -14,7 +14,7 @@ run: build/viewer
 	build/viewer $(IMAGE)
 
 test: build/viewer
-	xvfb-run -a -s "-screen 0 1280x800x24" python3 tests/viewer_interaction.py
+	xvfb-run -a -s "-screen 0 1440x800x24" python3 tests/viewer_interaction.py
 
 clean:
 	rm -rf build
