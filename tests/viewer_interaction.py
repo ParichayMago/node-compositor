@@ -1167,14 +1167,20 @@ def doubled(source, mode, percent):
     return [bytes(mixed(value) for value in row) for row in source]
 
 
+def flag_at(rows, left, top):
+    """How wide the flag is whose top-left corner is at a place on the canvas: 0 if none is."""
+    row, across = rows[top + 5], range(left, min(left + 45, len(rows[0]) // 3))
+    behind = [x for x in across if row[x * 3 : x * 3 + 3] == FLAG]
+    return behind[-1] + 1 - left if behind and behind[0] == left else 0
+
+
 def flag_widths(rows, corner):
-    """How wide the flags above and below the node at a corner are: 0 where there is none."""
-    widths = []
-    for y in (corner[1] - FLAG_REACH + 5, corner[1] + NODE_H + FLAG_REACH - 6):
-        left = corner[0] - PORT_R
-        behind = [x for x in range(left, left + 60) if rows[y][x * 3 : x * 3 + 3] == FLAG]
-        widths.append(behind[-1] + 1 - left if behind and behind[0] == left else 0)
-    return tuple(widths)
+    """How wide the flags above and below the left end of the node at a corner are."""
+    left = corner[0] - PORT_R
+    return (
+        flag_at(rows, left, corner[1] - FLAG_REACH),
+        flag_at(rows, left, corner[1] + NODE_H + FLAG_REACH - 11),
+    )
 
 
 def knob(rows, corner):
@@ -1334,6 +1340,33 @@ def blend_checks(win, cursor, nodes, source, opened):
     xdo("mouseup", 1)
     win.move(*rest)
     win.wait_for(None, "after putting a Blend node back", lambda rows: changed_bounds(rows, placed))
+
+    # A flag that the canvas's edge would cut off shows whole somewhere else. With no room
+    # above or below the node it goes beside the dot it names, on the left, or on the right
+    # when the node is in a corner. Past the side of the canvas it slides along the node.
+    def flagged(corner, upper, lower, what):
+        """Take the Blend node to a corner and wait for its flags to be at two places."""
+        nonlocal blend
+        win.drag((blend[0] + 8, blend[1] + 20), (corner[0] + 8, corner[1] + 20))
+        blend = corner
+        win.move(*rest)
+        win.wait_for(flags, what, lambda rows: (flag_at(rows, *upper), flag_at(rows, *lower)))
+
+    home, above, below, beside = blend, -FLAG_REACH, NODE_H + 2, PORT_R + 2
+    x, y = 300, 5
+    flagged((x, y), (x - beside - flags[0], y), (x - PORT_R, y + below), "at the top edge")
+    y = win.h - NODE_H - 5
+    flagged((x, y), (x - PORT_R, y + above), (x - beside - flags[1], y + NODE_H - 11), "at the bottom edge")
+    x, y = 2, 200
+    flagged((x, y), (0, y + above), (0, y + below), "at the left edge")
+    y = 5
+    flagged((x, y), (x + NODE_W + beside, y), (0, y + below), "in the top-left corner")
+    y = win.h - NODE_H - 5
+    flagged((x, y), (0, y + above), (x + NODE_W + beside, y + NODE_H - 11), "in the bottom-left corner")
+    x, y = win.w - 20, 200
+    flagged((x, y), (win.w - flags[0], y + above), (win.w - flags[1], y + below), "at the right edge")
+    flagged(home, (home[0] - PORT_R, home[1] + above), (home[0] - PORT_R, home[1] + below), "back in the open")
+    xdo("click", 1)
 
     # Mixed with a second copy of itself, at any strength, it is the image again exactly.
     wire(second, dot(blend, 1))

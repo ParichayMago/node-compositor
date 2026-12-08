@@ -901,8 +901,13 @@ static void draw_placing(cairo_t *cr, GtkWidget *widget, Viewer *v)
 
 /* The flags that name the inputs of a blend node on the canvas, whose top-left corner is
  * at (x, y): one above the node for its upper input and one below it for its lower, each
- * on a stem from its dot. The node has no room for them inside. */
-static void draw_flags(cairo_t *cr, GtkWidget *widget, double x, double y)
+ * on a stem from its dot. The node has no room for them inside.
+ *
+ * A flag that the canvas's edge would cut off goes where it shows whole instead. One with
+ * no room above or below goes beside its dot: left of the node, or right of it when the
+ * left has no room either. One that reaches past the side of the canvas slides along the
+ * node to stay inside. Either way it leaves the canvas only as the node itself does. */
+static void draw_flags(Viewer *v, cairo_t *cr, GtkWidget *widget, double x, double y)
 {
     for (int port = 0; port < NODE_INPUTS; port++) {
         char *markup = g_strdup_printf("<span size=\"x-small\">%s</span>", blend_inputs[port]);
@@ -915,9 +920,23 @@ static void draw_flags(cairo_t *cr, GtkWidget *widget, double x, double y)
         double top = port == 0 ? y - FLAG_GAP - FLAG_H : y + NODE_H + FLAG_GAP;
         port_offset(KIND_BLEND, port, &px, &py);
 
-        set_colour(cr, 0x5d626b);
-        cairo_rectangle(cr, x + px - 0.5, MIN(top, y + py), 1, fabs(top - y - py));
-        cairo_fill(cr);
+        gboolean beside = top < 0 || top + FLAG_H > v->view_h;
+        if (beside) {
+            left = x - PORT_R - FLAG_GAP - w;
+            if (left < 0)
+                left = x + NODE_W + PORT_R + FLAG_GAP;
+            top = port == 0 ? MIN(MAX(y, 0), y + NODE_H - FLAG_H)
+                            : MAX(MIN(y + NODE_H, v->view_h) - FLAG_H, y);
+        } else {
+            left = MAX(MIN(left, v->view_w - w), 0);
+            left = CLAMP(left, x - PORT_R - w, x + NODE_W + PORT_R - w);
+        }
+        /* The stem only reaches a flag that is in its usual place. */
+        if (!beside && left == x - PORT_R) {
+            set_colour(cr, 0x5d626b);
+            cairo_rectangle(cr, x + px - 0.5, MIN(top, y + py), 1, fabs(top - y - py));
+            cairo_fill(cr);
+        }
         cairo_new_sub_path(cr);
         cairo_arc(cr, left + w - r, top + r, r, -G_PI_2, 0);
         cairo_arc(cr, left + w - r, top + FLAG_H - r, r, 0, G_PI_2);
@@ -1084,7 +1103,7 @@ static gboolean on_draw(GtkWidget *area, cairo_t *cr, Viewer *v)
         double x, y;
         node_corner(v, node, &x, &y);
         if (node->kind == KIND_BLEND)
-            draw_flags(cr, area, x, y);
+            draw_flags(v, cr, area, x, y);
     }
     /* Wires run from dot to dot wherever the nodes now are, underneath all the nodes. */
     draw_wires(v, cr);
