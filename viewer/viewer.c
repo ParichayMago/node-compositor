@@ -28,6 +28,7 @@
 #define WIRE_REACH 5    /* how close to a wire the pointer has to be to pick it */
 #define COLOUR_LIT 0xffffff
 #define COLOUR_PICKED 0xffd166
+#define PICKED_W 3      /* width of a picked node's outline; odd, to stay on whole pixels */
 #define ITEM_X 16       /* where the palette shows its node */
 #define ITEM_Y 44
 
@@ -444,8 +445,9 @@ static void draw_node(cairo_t *cr, GtkWidget *widget, double x, double y, Look l
     set_colour(cr, 0x3a3d44);
     cairo_fill_preserve(cr);
     set_colour(cr, outlines[look]);
-    cairo_set_line_width(cr, 1);
+    cairo_set_line_width(cr, look == LOOK_PICKED ? PICKED_W : 1);
     cairo_stroke(cr);
+    cairo_set_line_width(cr, 1);
 
     /* Two overlapping discs stand for blending. */
     cairo_arc(cr, x + 18, y + NODE_H / 2.0, 7, 0, 2 * G_PI);

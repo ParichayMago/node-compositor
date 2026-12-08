@@ -29,6 +29,7 @@ NODE_W, NODE_H, NODE_RADIUS = 120, 40, 6
 NODE_EDGE = bytes((0x7A, 0x80, 0x8A))  # outline of a node on the canvas
 NODE_LIT = bytes((0xFF, 0xFF, 0xFF))  # its outline under the pointer
 NODE_PICKED = bytes((0xFF, 0xD1, 0x66))  # its outline once pressed, when Delete would remove it
+PICKED_W = 3  # how wide that outline is, where the others are 1
 PORT_R = 5  # radius of the dots on a node's left and right edges
 OUTPUT = 2  # the number of a node's output dot, after its two inputs
 DOT = bytes((0xAE, 0xB4, 0xBF))
@@ -135,41 +136,53 @@ def changed_bounds(rows, before):
     return None if top is None else (left, top, right, bottom)
 
 
-def outlines(rows, colour):
-    """Top-left corners of the node outlines of one colour that show in full."""
-    w = len(rows[0]) // 3
+def outlines(rows, colour, width=1):
+    """Top-left corners of the nodes that show in full and whose outlines are of one colour
+    and exactly so many pixels wide. The corner is that of the middle of the outline."""
+    w, h = len(rows[0]) // 3, len(rows)
     straight = NODE_W - 2 * NODE_RADIUS
+    half = width // 2
 
     def edge(x, y):
         return rows[y][x * 3 : x * 3 + 3] == colour
 
+    def side(x, y):
+        """Whether the outline runs down through x, y, counting what is cut off by the
+        canvas's left and right borders."""
+        across = range(x - half, x + half + 1)
+        return all(not 0 <= i < w or edge(i, y) for i in across) and not (
+            0 <= x + half + 1 < w and edge(x + half + 1, y)
+        )
+
     found = []
-    for y in range(len(rows) - NODE_H + 1):
+    for top in range(h - NODE_H - width + 2):
+        y = top + half
         at = 0
-        while (at := rows[y].find(colour, at)) >= 0:
+        while (at := rows[top].find(colour, at)) >= 0:
             if at % 3:
                 at += 1
                 continue
             start = end = at // 3
-            while end < w and edge(end, y):
+            while end < w and edge(end, top):
                 end += 1
             at = end * 3
             # The straight run along the top of an outline, with the rest of it around.
-            if abs(end - start - straight) > 2 or edge(start + 2, y + 1):
+            if abs(end - start - straight) > 2 or edge(start + 2, top + width):
                 continue
-            if not all(edge(x, y + NODE_H - 1) for x in range(start + 2, end - 2)):
+            run = range(start + 2, end - 2)
+            rows_down = [top + i + j for i in range(width) for j in (0, NODE_H - 1)]
+            if not all(edge(x, row) for x in run for row in rows_down):
                 continue
             # The dots leave the middle of the left edge and the top of the right edge bare.
             for x in range(max(start - NODE_RADIUS - 2, 0), min(start, w - NODE_W + 1)):
-                if edge(x, y + NODE_H // 2) and edge(x + NODE_W - 1, y + NODE_RADIUS + 2):
+                if side(x, y + NODE_H // 2) and side(x + NODE_W - 1, y + NODE_RADIUS + 2):
                     found.append((x, y))
     return found
 
 
 def nodes_shown(rows):
     """Top-left corners, in order, of the nodes that nothing hides any of."""
-    looks = (NODE_EDGE, NODE_LIT, NODE_PICKED)
-    return sorted(corner for colour in looks for corner in outlines(rows, colour))
+    return sorted(outlines(rows, NODE_EDGE) + outlines(rows, NODE_LIT) + picked_shown(rows))
 
 
 def lit_shown(rows):
@@ -178,13 +191,19 @@ def lit_shown(rows):
 
 
 def picked_shown(rows):
-    """The same for the nodes that are picked."""
-    return outlines(rows, NODE_PICKED)
+    """The same for the nodes that are picked, which have a bolder outline."""
+    return outlines(rows, NODE_PICKED, PICKED_W)
 
 
-def node_box(corner):
+def node_box(corner, picked=False):
     """Rectangle (left, top, right, bottom) that the node at a corner is drawn in, dots and all."""
-    return (corner[0] - PORT_R, corner[1], corner[0] + NODE_W + PORT_R, corner[1] + NODE_H)
+    grown = PICKED_W // 2 if picked else 0
+    return (
+        corner[0] - PORT_R,
+        corner[1] - grown,
+        corner[0] + NODE_W + PORT_R,
+        corner[1] + NODE_H + grown,
+    )
 
 
 def dot(corner, port):
@@ -517,11 +536,14 @@ def node_checks(win, cursor, a, b):
         cursor.expect("grab", "after dragging a node")
         shows(a, b, what=f"after dragging a node by {spot}")
     win.move(*empty)
-    moved = tuple((min, min, max, max)[i](node_box(start)[i], node_box(b)[i]) for i in range(4))
+    there = node_box(b, picked=True)  # the last node dragged is still picked
+    moved = tuple((min, min, max, max)[i](node_box(start)[i], there[i]) for i in range(4))
     win.wait_for(moved, "all that moving a node changed", lambda rows: changed_bounds(rows, before))
 
     # The empty canvas still pans, taking the nodes with the image.
     pan = (20, 10)
+    xdo("key", "Escape")  # panning leaves the node no longer picked, and so a little smaller
+    win.wait_for([], "after pressing Escape with a node picked", picked_shown)
     drawn = win.image_bounds()
     win.drag(empty, add(empty, pan))
     shows(add(a, pan), add(b, pan), what="after panning beside the nodes")
