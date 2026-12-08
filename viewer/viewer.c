@@ -1,6 +1,8 @@
 /* Image viewer: drag to pan, scroll to zoom about the pointer. A palette on the left holds
  * nodes that are dragged onto the canvas, where dragging a node moves it and dragging from
- * its output dot to another node's input dot wires the two together. */
+ * its output dot to another node's input dot wires the two together. An image node puts
+ * out the image, a blend node mixes its two inputs, and the canvas shows whatever is wired
+ * into a preview node. */
 
 #include <gtk/gtk.h>
 #include <math.h>
@@ -17,9 +19,32 @@
 #define NODE_W 120      /* a node is the same size in the palette and at every zoom on the canvas */
 #define NODE_H 40
 #define NODE_RADIUS 6
-#define NODE_INPUTS 2   /* input dots down a node's left edge, numbered from the top */
+#define NODE_INPUTS 2   /* the most input dots down a node's left edge, numbered from the top */
 #define OUTPUT NODE_INPUTS /* the number of the output dot, on the right edge */
 #define BODY (-1)       /* the part of a node that is none of its dots */
+#define SLIDER (-2)     /* the part of a blend node that sets its strength */
+#define SLIDER_X 10     /* where a slider's track starts, from the node's top-left corner... */
+#define SLIDER_Y 32
+#define SLIDER_W 100    /* ...and its length, which is a pixel for each percent */
+#define SLIDER_REACH 3.5 /* how far above or below the track the pointer can be to use it */
+#define FIGURE (-3)     /* the part of a blend node that shows its strength in figures... */
+#define FIGURE_X 77     /* ...which is a box this far from the node's top-left corner... */
+#define FIGURE_Y 7
+#define FIGURE_W 35     /* ...and of this size, with room for "100%" */
+#define FIGURE_H 17
+#define FIGURES 3       /* the most digits a strength is typed with */
+#define MENU (-4)       /* the part of a blend node that opens the menu of its modes... */
+#define BUTTON_X 63     /* ...which is a box this far from the node's left edge and this wide, */
+#define BUTTON_W 13     /* at the height of the strength's */
+#define MENU_X 6        /* where that menu opens, from the node's top-left corner... */
+#define MENU_Y 25
+#define MENU_W 84       /* ...its width, and the height of each mode in it */
+#define MENU_ROW 20
+#define FLAG_H 11       /* height of the flags that name a blend node's inputs... */
+#define FLAG_GAP 2      /* ...and how far above and below the node they are */
+#define STRENGTH 50     /* the strength of a new blend node, in percent */
+#define THUMB_W 24      /* the most room the picture on an image node takes up */
+#define THUMB_H 18
 #define PORT_R 5        /* radius of a dot */
 #define PORT_REACH 9    /* how close to a dot's centre the pointer has to be to use it */
 #define WIRE_ROOM 20    /* the gap between two nodes that a wire will pass through */
@@ -29,13 +54,42 @@
 #define COLOUR_LIT 0xffffff
 #define COLOUR_PICKED 0xffd166
 #define PICKED_W 3      /* width of a picked node's outline; odd, to stay on whole pixels */
-#define ITEM_X 16       /* where the palette shows its node */
+#define ITEM_X 16       /* where the palette shows the first of its nodes */
 #define ITEM_Y 44
+#define ITEM_GAP 12     /* the space between one of the palette's nodes and the next */
+
+/* What a node does, in the order the palette shows them. */
+typedef enum { KIND_IMAGE, KIND_BLEND, KIND_PREVIEW, KINDS } Kind;
+
+static const struct {
+    const char *label;
+    int inputs;            /* how many input dots it has */
+    gboolean output;       /* whether it has an output dot */
+} kinds[KINDS] = {
+    [KIND_IMAGE] = { "Image", 0, TRUE },
+    [KIND_BLEND] = { "Blend", 2, TRUE },
+    [KIND_PREVIEW] = { "Preview", 1, FALSE },
+};
+
+/* What a blend node mixes into its first input: its second input as it is, or the two
+ * multiplied, or the two screened. They are in the order its menu shows them. */
+typedef enum { MODE_NORMAL, MODE_MULTIPLY, MODE_SCREEN, MODES } Mode;
+
+static const char *const modes[MODES] = { "Normal", "Multiply", "Screen" };
+
+/* What a blend node's inputs are, from the top: the image that the other is mixed into,
+ * and the one laid on top of it. */
+static const char *const blend_inputs[NODE_INPUTS] = { "Base", "Layer" };
 
 typedef struct Node Node;
 struct Node {
+    Kind kind;
     double x, y;           /* centre, in image coordinates */
     Node *in[NODE_INPUTS]; /* the node whose output is wired to each input, or NULL */
+    Mode mode;             /* of a blend node */
+    int strength;          /* of a blend node: how much of that it mixes in, in percent */
+    cairo_surface_t *out;  /* what the node puts out, kept only while the preview is worked out */
+    gboolean worked_out;
 };
 
 /* How a node's outline or a wire is drawn: plainly, lit under the pointer, or picked. */
@@ -48,23 +102,27 @@ typedef struct {
 } Wire;
 
 /* What a held button is doing: moving the view, moving a node, pulling a new wire out of
- * an output, or nothing more after picking a wire. */
-typedef enum { DRAG_NONE, DRAG_VIEW, DRAG_NODE, DRAG_WIRE, DRAG_PICK } Drag;
+ * an output, sliding a blend node's strength, or nothing more after picking a wire. */
+typedef enum { DRAG_NONE, DRAG_VIEW, DRAG_NODE, DRAG_WIRE, DRAG_STRENGTH, DRAG_PICK } Drag;
 
 typedef struct {
     GtkWidget *window, *area, *palette;
-    cairo_surface_t *image;
+    cairo_surface_t *image; /* the image that was opened, which image nodes put out */
+    cairo_surface_t *thumb; /* a small copy of it for image nodes to show */
+    cairo_surface_t *shown; /* what the canvas shows: that image or a preview, or NULL for nothing */
     char *name;
     int img_w, img_h;
     int view_w, view_h;
     double zoom;           /* device pixels per image pixel */
     double ox, oy;         /* image origin in widget coordinates */
     gboolean fitted;       /* a fitted view follows the window size until the user moves it */
-    GdkCursor *hand, *fist, *cross, *point; /* open and closed hand, wiring, picking a wire... */
+    GdkCursor *hand, *fist, *cross, *point; /* open and closed hand, wiring, picking a wire, */
+    GdkCursor *slide, *text; /* sliding a strength, a strength to type... */
     GdkCursor *cursor;     /* ...and which of them is showing */
     guint drag_button;     /* 0 when not dragging */
     Drag drag;             /* what the drag is moving */
-    Node *drag_node;       /* the node being moved, or the one a wire is being pulled out of */
+    Node *drag_node;       /* the node being moved, the one a wire is being pulled out of, or
+                            * the one whose strength is being slid */
     double ptr_x, ptr_y;   /* where the pointer was last seen */
     gboolean ptr_inside;   /* the pointer is over the canvas */
     double press_x, press_y;
@@ -75,16 +133,30 @@ typedef struct {
     double held_x, held_y; /* image point that zoom is holding at (zoom_x, zoom_y) */
     GPtrArray *nodes;      /* the Nodes on the canvas, drawn in this order */
     Node *lit;             /* the node a drag would act on or is moving, or NULL... */
-    int lit_port;          /* ...and which part: BODY to move it, a dot to wire it */
+    int lit_port;          /* ...and which part: BODY to move it, a dot to wire it, SLIDER,
+                            * or FIGURE or MENU, where a click would start typing or open
+                            * the menu */
+    Node *menu;            /* the blend node whose menu of modes is open, or NULL... */
+    int menu_row;          /* ...the mode in it that is under the pointer, or -1... */
+    gboolean menu_shut;    /* ...and whether the press on the moved node shut that node's menu */
+    gboolean mode_picked;  /* the last press picked a mode from the menu... */
+    guint32 mode_time;     /* ...at this time... */
+    double mode_x, mode_y; /* ...and here */
+    int press_part;        /* the part of the moved node that was pressed */
+    Node *typing;          /* the blend node whose strength is being typed, or NULL... */
+    char typed[FIGURES + 1]; /* ...the digits it will be given... */
+    gboolean typed_over;   /* ...and whether they are still the old ones, which typing replaces */
     double node_dx, node_dy; /* from the moved node's top-left corner to the pointer */
     double from_x, from_y; /* where the moved node was picked up */
+    int from_strength;     /* the strength the slid node had before */
     Wire hot;              /* the wire that a click would pick */
     Wire picked;           /* the wire that Delete would remove... */
     Node *picked_node;     /* ...or the node that it would; never both */
     cairo_t *probe;        /* for finding the wire under the pointer; nothing is drawn with it */
     GdkCursor *palette_cursor;   /* which cursor the palette is showing */
-    gboolean item_hover;         /* the pointer is over the palette's node */
+    int item_hover;              /* the kind of the palette's node under the pointer, or -1 */
     gboolean placing;            /* a node picked up from the palette is following the pointer */
+    Kind place_kind;             /* which kind of node that is */
     double place_dx, place_dy;   /* from that node's top-left corner to the pointer */
     double place_x, place_y;     /* that corner, in canvas coordinates */
     gboolean droppable;          /* the pointer is over the canvas, where letting go leaves it */
@@ -154,12 +226,20 @@ static gboolean in_node(double x, double y)
     return hypot(x - CLAMP(x, r, NODE_W - r), y - CLAMP(y, r, NODE_H - r)) <= r;
 }
 
-/* The centre of one of a node's dots, measured from the node's top-left corner. The dots
- * sit on the node's outline. */
-static void port_offset(int port, double *x, double *y)
+/* Whether a kind of node has the dot of some number. */
+static gboolean has_port(Kind kind, int port)
+{
+    return port == OUTPUT ? kinds[kind].output : port < kinds[kind].inputs;
+}
+
+/* The centre of one of the dots of a kind of node, measured from the node's top-left
+ * corner. The dots sit on the node's outline. */
+static void port_offset(Kind kind, int port, double *x, double *y)
 {
     *x = port == OUTPUT ? NODE_W - 0.5 : 0.5;
-    *y = port == OUTPUT ? NODE_H / 2.0 : NODE_H / 2.0 + (port - (NODE_INPUTS - 1) / 2.0) * 16;
+    *y = NODE_H / 2.0;
+    if (port != OUTPUT)
+        *y += (port - (kinds[kind].inputs - 1) / 2.0) * 16;
 }
 
 /* Where the centre of one of a node's dots is drawn. */
@@ -167,13 +247,35 @@ static void port_centre(Viewer *v, Node *node, int port, double *x, double *y)
 {
     double px, py;
     node_corner(v, node, x, y);
-    port_offset(port, &px, &py);
+    port_offset(node->kind, port, &px, &py);
     *x += px;
     *y += py;
 }
 
+/* Whether the slider of a blend node is at the point (x, y) measured from the node's
+ * top-left corner. */
+static gboolean on_slider(double x, double y)
+{
+    return x >= SLIDER_X - 0.5 && x <= SLIDER_X + SLIDER_W + 0.5 &&
+           fabs(y - SLIDER_Y) <= SLIDER_REACH;
+}
+
+/* Whether the strength of a blend node is shown at the point (x, y) measured from the
+ * node's top-left corner. */
+static gboolean on_figure(double x, double y)
+{
+    return x >= FIGURE_X && x < FIGURE_X + FIGURE_W && y >= FIGURE_Y && y < FIGURE_Y + FIGURE_H;
+}
+
+/* Whether the button that opens a blend node's menu is at the point (x, y) measured from
+ * the node's top-left corner. */
+static gboolean on_button(double x, double y)
+{
+    return x >= BUTTON_X && x < BUTTON_X + BUTTON_W && y >= FIGURE_Y && y < FIGURE_Y + FIGURE_H;
+}
+
 /* The topmost node at (x, y) on the canvas, or NULL, and the part of it that is there:
- * the nearest of its dots that is within reach, or else BODY. */
+ * the nearest of its dots that is within reach, or else its SLIDER, FIGURE, MENU or BODY. */
 static Node *node_at(Viewer *v, double x, double y, int *part)
 {
     if (x < 0 || x >= v->view_w || y < 0 || y >= v->view_h)
@@ -185,17 +287,46 @@ static Node *node_at(Viewer *v, double x, double y, int *part)
         *part = BODY;
         for (int port = 0; port <= NODE_INPUTS; port++) {
             double px, py;
-            port_offset(port, &px, &py);
+            if (!has_port(node->kind, port))
+                continue;
+            port_offset(node->kind, port, &px, &py);
             double distance = hypot(x - nx - px, y - ny - py);
             if (distance <= nearest) {
                 nearest = distance;
                 *part = port;
             }
         }
+        if (*part == BODY && node->kind == KIND_BLEND && on_slider(x - nx, y - ny))
+            *part = SLIDER;
+        if (*part == BODY && node->kind == KIND_BLEND && on_figure(x - nx, y - ny))
+            *part = FIGURE;
+        if (*part == BODY && node->kind == KIND_BLEND && on_button(x - nx, y - ny))
+            *part = MENU;
         if (*part != BODY || in_node(x - nx, y - ny))
             return node;
     }
     return NULL;
+}
+
+/* Where the top-left corner of the open menu is drawn: under its node's name, or as near
+ * to there as keeps it on the canvas. */
+static void menu_corner(Viewer *v, double *x, double *y)
+{
+    node_corner(v, v->menu, x, y);
+    *x = CLAMP(*x + MENU_X, 0, MAX(v->view_w - MENU_W, 0));
+    *y = CLAMP(*y + MENU_Y, 0, MAX(v->view_h - MODES * MENU_ROW, 0));
+}
+
+/* The mode that the open menu shows at (x, y) on the canvas, or -1. */
+static int menu_at(Viewer *v, double x, double y)
+{
+    double mx, my;
+    if (!v->menu)
+        return -1;
+    menu_corner(v, &mx, &my);
+    if (x < mx || x >= mx + MENU_W || y < my || y >= my + MODES * MENU_ROW)
+        return -1;
+    return (int)((y - my) / MENU_ROW);
 }
 
 /* Whether what node a puts out reaches node b, as it does when they are the same node. */
@@ -295,14 +426,21 @@ static Wire wire_at(Viewer *v, double x, double y)
 }
 
 /* An open hand on the canvas, closing into a fist during a drag, a cross on an output dot
- * and while a wire is pulled out of one, and a pointing hand on a wire. */
+ * and while a wire is pulled out of one, arrows to either side on a slider and while it is
+ * slid, a text cursor on a strength that a click would start typing, and a pointing hand
+ * on a wire, on the button that opens a menu and on a mode in the menu. */
 static void update_cursor(Viewer *v)
 {
     GdkWindow *win = gtk_widget_get_window(v->area);
     GdkCursor *cursor = v->drag_button ? v->fist : v->hand;
     if (v->drag == DRAG_WIRE || (!v->drag_button && v->lit && v->lit_port == OUTPUT))
         cursor = v->cross;
-    else if (v->drag == DRAG_PICK || v->hot.node)
+    else if (v->drag == DRAG_STRENGTH || (!v->drag_button && v->lit && v->lit_port == SLIDER))
+        cursor = v->slide;
+    else if (!v->drag_button && v->lit && v->lit_port == FIGURE)
+        cursor = v->text;
+    else if (v->drag == DRAG_PICK || v->hot.node || v->menu_row >= 0 ||
+             (!v->drag_button && v->lit && v->lit_port == MENU))
         cursor = v->point;
     if (win && cursor != v->cursor) {
         gdk_window_set_cursor(win, cursor);
@@ -311,36 +449,188 @@ static void update_cursor(Viewer *v)
 }
 
 /* What a press at the pointer would act on is lit: a node it would move, an output dot it
- * would pull a wire out of, or a wire it would pick. A node stays lit while it moves, and
- * while a wire is pulled the input dot it would go into is lit instead. */
+ * would pull a wire out of, a slider it would slide, a strength a click would start
+ * typing, a button a click would open a menu from, or a wire it would pick. A node stays
+ * lit while it moves and a slider while it slides, and while a wire is pulled the input
+ * dot it would go into is lit instead. Over the open menu it is the mode there that is
+ * lit, and nothing underneath. */
 static void update_lit(Viewer *v)
 {
     Node *lit = NULL;
     int port = BODY;
     Wire hot = { NULL, 0 };
+    int row = !v->drag_button && v->ptr_inside ? menu_at(v, v->ptr_x, v->ptr_y) : -1;
     if (v->drag == DRAG_NODE) {
         lit = v->drag_node;
+    } else if (v->drag == DRAG_STRENGTH) {
+        lit = v->drag_node;
+        port = SLIDER;
     } else if (v->drag == DRAG_WIRE) {
         lit = node_at(v, v->ptr_x, v->ptr_y, &port);
         /* A wire goes into an input, and not one that would lead back to where it began. */
-        if (lit && (port == BODY || port == OUTPUT || feeds(lit, v->drag_node)))
+        if (lit && (port < 0 || port == OUTPUT || feeds(lit, v->drag_node)))
             lit = NULL;
-    } else if (!v->drag_button && v->ptr_inside) {
+    } else if (!v->drag_button && v->ptr_inside && row < 0) {
         lit = node_at(v, v->ptr_x, v->ptr_y, &port);
-        if (port != OUTPUT)
+        if (port != OUTPUT && port != SLIDER && port != FIGURE && port != MENU)
             port = BODY; /* a drag from an input dot moves the node */
         if (!lit)
             hot = wire_at(v, v->ptr_x, v->ptr_y);
     }
     if (!lit)
         port = BODY;
-    if (lit != v->lit || port != v->lit_port || !same_wire(hot, v->hot)) {
+    if (lit != v->lit || port != v->lit_port || !same_wire(hot, v->hot) || row != v->menu_row) {
         v->lit = lit;
         v->lit_port = port;
         v->hot = hot;
+        v->menu_row = row;
         gtk_widget_queue_draw(v->area);
     }
     update_cursor(v);
+}
+
+/* A new image that is so many percent of the way from one image to what a mode makes of
+ * it and another of the same size: that other image, the two multiplied, or the two
+ * screened. Either may be NULL, which stands for nothing at all, and so may the result. */
+static cairo_surface_t *mix(cairo_surface_t *a, cairo_surface_t *b, Mode mode, int percent)
+{
+    if (percent == 0 || (percent == 100 && mode == MODE_NORMAL) || (!a && !b)) {
+        cairo_surface_t *one = percent == 0 ? a : b;
+        return one ? cairo_surface_reference(one) : NULL;
+    }
+    int w = cairo_image_surface_get_width(a ? a : b);
+    int h = cairo_image_surface_get_height(a ? a : b);
+    cairo_surface_t *out = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+    if (cairo_surface_status(out) != CAIRO_STATUS_SUCCESS) {
+        cairo_surface_destroy(out);
+        return NULL;
+    }
+    int stride = cairo_image_surface_get_stride(out);
+    guchar *nothing = g_malloc0(stride);
+    for (int y = 0; y < h; y++) {
+        const guchar *from = a ? cairo_image_surface_get_data(a) + y * stride : nothing;
+        const guchar *to = b ? cairo_image_surface_get_data(b) + y * stride : nothing;
+        guchar *row = cairo_image_surface_get_data(out) + y * stride;
+        /* Colours are stored multiplied by their alpha, so each byte mixes like the rest.
+         * Nothing is all zeros: multiplied with an image it leaves nothing, and screened
+         * with one it leaves the image. */
+        for (int i = 0; i < w * 4; i++) {
+            int mixed = to[i], product = (from[i] * to[i] + 127) / 255;
+            if (mode == MODE_MULTIPLY)
+                mixed = product;
+            else if (mode == MODE_SCREEN)
+                mixed = from[i] + to[i] - product;
+            row[i] = (from[i] * (100 - percent) + mixed * percent + 50) / 100;
+        }
+    }
+    g_free(nothing);
+    cairo_surface_mark_dirty(out);
+    return out;
+}
+
+/* What a node puts out, or NULL for nothing. It is worked out once however many inputs
+ * it feeds, and belongs to the node. */
+static cairo_surface_t *output_of(Viewer *v, Node *node)
+{
+    if (!node)
+        return NULL;
+    if (!node->worked_out) {
+        node->worked_out = TRUE;
+        if (node->kind == KIND_IMAGE)
+            node->out = cairo_surface_reference(v->image);
+        else if (node->kind == KIND_BLEND)
+            node->out = mix(output_of(v, node->in[0]), output_of(v, node->in[1]), node->mode,
+                            node->strength);
+    }
+    return node->out;
+}
+
+/* Work out what the canvas shows: what goes into the uppermost preview node that has a
+ * wire into it, or the image itself when there is none. For after any change to the nodes
+ * that could alter that. */
+static void update_shown(Viewer *v)
+{
+    cairo_surface_t *shown = v->image;
+    for (guint i = v->nodes->len; i-- > 0;) {
+        Node *node = g_ptr_array_index(v->nodes, i);
+        if (node->kind == KIND_PREVIEW && node->in[0]) {
+            shown = output_of(v, node->in[0]);
+            break;
+        }
+    }
+    if (shown)
+        cairo_surface_reference(shown);
+    for (guint i = 0; i < v->nodes->len; i++) {
+        Node *node = g_ptr_array_index(v->nodes, i);
+        g_clear_pointer(&node->out, cairo_surface_destroy);
+        node->worked_out = FALSE;
+    }
+    g_clear_pointer(&v->shown, cairo_surface_destroy);
+    v->shown = shown;
+    gtk_widget_queue_draw(v->area);
+}
+
+/* Put the slider that is held where the pointer is along it. */
+static void slide(Viewer *v)
+{
+    double x, y;
+    node_corner(v, v->drag_node, &x, &y);
+    int strength = (int)round(CLAMP(v->ptr_x - x - SLIDER_X, 0, SLIDER_W) * 100 / SLIDER_W);
+    if (strength != v->drag_node->strength) {
+        v->drag_node->strength = strength;
+        update_shown(v);
+    }
+}
+
+/* Start typing a blend node's strength. The digits it has are there to be typed over. */
+static void start_typing(Viewer *v, Node *node)
+{
+    v->typing = node;
+    g_snprintf(v->typed, sizeof v->typed, "%d", node->strength);
+    v->typed_over = TRUE;
+    gtk_widget_queue_draw(v->area);
+}
+
+/* Stop typing a strength, and either give the node what was typed, which is no more than
+ * 100, or leave it as it was. With no digits typed it is left as it was too. */
+static void stop_typing(Viewer *v, gboolean keep)
+{
+    if (!v->typing)
+        return;
+    int strength = MIN((int)g_ascii_strtoll(v->typed, NULL, 10), 100);
+    Node *node = v->typing;
+    v->typing = NULL;
+    gtk_widget_queue_draw(v->area);
+    if (keep && v->typed[0] && strength != node->strength) {
+        node->strength = strength;
+        update_shown(v);
+    }
+}
+
+/* A key pressed while a strength is typed: a digit to add, or to start again with if
+ * the old ones are still there, Backspace to take one off, Enter to keep what is typed
+ * or Escape to give it up. */
+static void type_key(Viewer *v, guint key)
+{
+    size_t typed = v->typed_over ? 0 : strlen(v->typed);
+    int digit = key >= GDK_KEY_0 && key <= GDK_KEY_9         ? (int)(key - GDK_KEY_0)
+                : key >= GDK_KEY_KP_0 && key <= GDK_KEY_KP_9 ? (int)(key - GDK_KEY_KP_0)
+                                                             : -1;
+    if (key == GDK_KEY_Escape) {
+        stop_typing(v, FALSE);
+    } else if (key == GDK_KEY_Return || key == GDK_KEY_KP_Enter || key == GDK_KEY_ISO_Enter) {
+        stop_typing(v, TRUE);
+    } else if (digit >= 0 || key == GDK_KEY_BackSpace || key == GDK_KEY_Delete ||
+               key == GDK_KEY_KP_Delete) {
+        /* Delete has nothing after the last digit to take off, only all of the old ones. */
+        if (key == GDK_KEY_BackSpace && typed > 0)
+            typed--;
+        if (digit >= 0 && typed < FIGURES)
+            v->typed[typed++] = '0' + digit;
+        v->typed[typed] = '\0';
+        v->typed_over = FALSE;
+        gtk_widget_queue_draw(v->area);
+    }
 }
 
 /* Keep the moved node under the pointer by the spot it was picked up by. That spot stays
@@ -361,6 +651,8 @@ static void view_changed(Viewer *v)
     v->zooming = FALSE;
     if (v->drag == DRAG_NODE) {
         carry_node(v);
+    } else if (v->drag == DRAG_STRENGTH) {
+        slide(v); /* the node has moved under the pointer */
     } else if (v->drag == DRAG_VIEW) {
         /* Pick the image up from wherever it now is, so that after an edge has stopped it,
          * or the zoom has changed, it follows the pointer again at once. */
@@ -427,13 +719,54 @@ static void set_colour(cairo_t *cr, guint32 rgb)
     cairo_set_source_rgb(cr, (rgb >> 16) / 255.0, (rgb >> 8 & 0xff) / 255.0, (rgb & 0xff) / 255.0);
 }
 
-/* A blend node with its top-left corner at (x, y) in the coordinates of widget. One of its
- * dots may be lit: lit_port is that dot's number, or BODY for none. */
-static void draw_node(cairo_t *cr, GtkWidget *widget, double x, double y, Look look,
-                      int lit_port, double alpha)
+/* The picture that tells a kind of node from the others, centred on (x, y): the image
+ * itself, two overlapping discs for blending, or an eye. */
+static void draw_icon(Viewer *v, cairo_t *cr, Kind kind, double x, double y)
+{
+    if (kind == KIND_IMAGE) {
+        int w = cairo_image_surface_get_width(v->thumb);
+        int h = cairo_image_surface_get_height(v->thumb);
+        double l = round(x - w / 2.0), t = round(y - h / 2.0);
+        cairo_set_source_surface(cr, v->thumb, l, t);
+        cairo_rectangle(cr, l, t, w, h);
+        cairo_fill(cr);
+        cairo_rectangle(cr, l - 0.5, t - 0.5, w + 1, h + 1);
+        set_colour(cr, 0x1c1d20);
+        cairo_stroke(cr);
+    } else if (kind == KIND_BLEND) {
+        cairo_arc(cr, x - 4, y, 7, 0, 2 * G_PI);
+        set_colour(cr, 0xe8734a);
+        cairo_fill(cr);
+        cairo_arc(cr, x + 4, y, 7, 0, 2 * G_PI);
+        cairo_set_source_rgba(cr, 0.29, 0.61, 0.91, 0.8);
+        cairo_fill(cr);
+    } else {
+        cairo_move_to(cr, x - 11, y);
+        cairo_curve_to(cr, x - 5, y - 9, x + 5, y - 9, x + 11, y);
+        cairo_curve_to(cr, x + 5, y + 9, x - 5, y + 9, x - 11, y);
+        set_colour(cr, 0xececec);
+        cairo_fill(cr);
+        cairo_arc(cr, x, y, 3.5, 0, 2 * G_PI);
+        set_colour(cr, 0x2f6fb5);
+        cairo_fill(cr);
+    }
+}
+
+/* A node with its top-left corner at (x, y) in the coordinates of widget: one placed on
+ * the canvas, or else the palette's, which shows its kind where a placed blend node shows
+ * its mode and the button for the menu of them. One part of it may be lit: lit_port is a
+ * dot's number, SLIDER, FIGURE or MENU, or BODY for none. If its strength is being typed,
+ * it shows the digits typed so far instead. */
+static void draw_node(Viewer *v, cairo_t *cr, GtkWidget *widget, const Node *node,
+                      gboolean placed, double x, double y, Look look, int lit_port,
+                      double alpha)
 {
     static const guint32 outlines[LOOKS] = { 0x7a808a, COLOUR_LIT, COLOUR_PICKED };
+    Kind kind = node->kind;
+    gboolean typing = node == v->typing, moded = placed && kind == KIND_BLEND;
     double r = NODE_RADIUS, l = x + 0.5, t = y + 0.5, w = NODE_W - 1, h = NODE_H - 1;
+    /* A blend node's name moves up to make room for the slider underneath. */
+    double row = y + (kind == KIND_BLEND ? 15 : NODE_H / 2.0);
 
     cairo_push_group(cr);
     cairo_new_sub_path(cr);
@@ -449,25 +782,90 @@ static void draw_node(cairo_t *cr, GtkWidget *widget, double x, double y, Look l
     cairo_stroke(cr);
     cairo_set_line_width(cr, 1);
 
-    /* Two overlapping discs stand for blending. */
-    cairo_arc(cr, x + 18, y + NODE_H / 2.0, 7, 0, 2 * G_PI);
-    set_colour(cr, 0xe8734a);
-    cairo_fill(cr);
-    cairo_arc(cr, x + 26, y + NODE_H / 2.0, 7, 0, 2 * G_PI);
-    cairo_set_source_rgba(cr, 0.29, 0.61, 0.91, 0.8);
-    cairo_fill(cr);
-
-    PangoLayout *label = gtk_widget_create_pango_layout(widget, "Blend");
-    int label_h;
+    /* The name of a mode takes all the room there is before the button, so it does
+     * without the picture. */
+    if (!moded)
+        draw_icon(v, cr, kind, x + 20, row);
+    PangoLayout *label = gtk_widget_create_pango_layout(widget, moded ? modes[node->mode]
+                                                                      : kinds[kind].label);
+    int label_w, label_h;
     pango_layout_get_pixel_size(label, NULL, &label_h);
     set_colour(cr, 0xececec);
-    cairo_move_to(cr, x + 44, y + (NODE_H - label_h) / 2.0);
+    cairo_move_to(cr, x + (moded ? 10 : 38), row - label_h / 2.0);
     pango_cairo_show_layout(cr, label);
+
+    if (moded) {
+        /* The button is an arrowhead pointing down to where the menu opens, in a box
+         * when a click would open it and while it is open. */
+        gboolean open = node == v->menu;
+        double mid = x + BUTTON_X + BUTTON_W / 2.0;
+        if (open || lit_port == MENU) {
+            cairo_rectangle(cr, x + BUTTON_X + 0.5, y + FIGURE_Y + 0.5, BUTTON_W - 1, FIGURE_H - 1);
+            set_colour(cr, 0x1c1d20);
+            cairo_fill_preserve(cr);
+            set_colour(cr, open ? COLOUR_PICKED : 0x7a808a);
+            cairo_stroke(cr);
+        }
+        cairo_move_to(cr, mid - 4, row - 1.5);
+        cairo_line_to(cr, mid + 4, row - 1.5);
+        cairo_line_to(cr, mid, row + 3.5);
+        cairo_close_path(cr);
+        set_colour(cr, open || lit_port == MENU ? COLOUR_LIT : 0xb4b8c0);
+        cairo_fill(cr);
+    }
+
+    if (kind == KIND_BLEND) {
+        /* The strength in figures, at the far end from the name with room for "100%"... */
+        int strength = node->strength;
+        char *percent = typing ? g_strdup_printf("<small>%s%%</small>", v->typed)
+                               : g_strdup_printf("<small>%d%%</small>", strength);
+        pango_layout_set_markup(label, percent, -1);
+        g_free(percent);
+        pango_layout_get_pixel_size(label, &label_w, &label_h);
+        double fx = x + NODE_W - 9 - label_w, fy = row - label_h / 2.0;
+        /* A box round them shows where a click starts typing, and that typing has begun. */
+        if (typing || lit_port == FIGURE) {
+            cairo_rectangle(cr, x + FIGURE_X + 0.5, y + FIGURE_Y + 0.5, FIGURE_W - 1, FIGURE_H - 1);
+            set_colour(cr, 0x1c1d20);
+            cairo_fill_preserve(cr);
+            set_colour(cr, typing ? COLOUR_PICKED : 0x7a808a);
+            cairo_stroke(cr);
+        }
+        if (typing) {
+            /* The old digits are marked as what typing replaces. New ones end at a caret. */
+            PangoRectangle caret;
+            pango_layout_get_cursor_pos(label, strlen(v->typed), &caret, NULL);
+            double end = fx + round((double)caret.x / PANGO_SCALE);
+            set_colour(cr, v->typed_over ? 0x2f6fb5 : COLOUR_LIT);
+            cairo_rectangle(cr, v->typed_over ? fx : end, fy + 1, v->typed_over ? end - fx : 1,
+                            label_h - 2);
+            cairo_fill(cr);
+        }
+        set_colour(cr, typing || lit_port == FIGURE ? COLOUR_LIT : 0xb4b8c0);
+        cairo_move_to(cr, fx, fy);
+        pango_cairo_show_layout(cr, label);
+
+        /* ...and as a knob along the track, the part behind it filled in. */
+        double knob = x + SLIDER_X + strength * SLIDER_W / 100.0;
+        set_colour(cr, 0x1c1d20);
+        cairo_rectangle(cr, x + SLIDER_X, y + SLIDER_Y - 1, SLIDER_W, 2);
+        cairo_fill(cr);
+        set_colour(cr, 0xaeb4bf);
+        cairo_rectangle(cr, x + SLIDER_X, y + SLIDER_Y - 1, knob - x - SLIDER_X, 2);
+        cairo_fill(cr);
+        cairo_arc(cr, knob, y + SLIDER_Y, 3.5, 0, 2 * G_PI);
+        set_colour(cr, lit_port == SLIDER ? COLOUR_PICKED : 0xececec);
+        cairo_fill_preserve(cr);
+        set_colour(cr, 0x1c1d20);
+        cairo_stroke(cr);
+    }
     g_object_unref(label);
 
     for (int port = 0; port <= NODE_INPUTS; port++) {
         double px, py;
-        port_offset(port, &px, &py);
+        if (!has_port(kind, port))
+            continue;
+        port_offset(kind, port, &px, &py);
         cairo_new_path(cr);
         cairo_arc(cr, x + px, y + py, PORT_R - 0.5, 0, 2 * G_PI);
         set_colour(cr, port == lit_port ? COLOUR_PICKED : 0xaeb4bf);
@@ -480,6 +878,15 @@ static void draw_node(cairo_t *cr, GtkWidget *widget, double x, double y, Look l
     cairo_paint_with_alpha(cr, alpha);
 }
 
+/* One of the palette's nodes, with its top-left corner at (x, y) in the coordinates of
+ * widget. */
+static void draw_item(Viewer *v, cairo_t *cr, GtkWidget *widget, Kind kind, double x,
+                      double y, Look look, double alpha)
+{
+    Node item = { .kind = kind, .strength = STRENGTH };
+    draw_node(v, cr, widget, &item, FALSE, x, y, look, BODY, alpha);
+}
+
 /* The node being dragged out of the palette, which the palette and the canvas each draw
  * their part of. It is solid where letting go leaves it and faint where that puts it back. */
 static void draw_placing(cairo_t *cr, GtkWidget *widget, Viewer *v)
@@ -487,8 +894,80 @@ static void draw_placing(cairo_t *cr, GtkWidget *widget, Viewer *v)
     int dx, dy;
     if (!v->placing || !gtk_widget_translate_coordinates(v->area, widget, 0, 0, &dx, &dy))
         return;
-    draw_node(cr, widget, dx + drawn_origin(v, v->place_x), dy + drawn_origin(v, v->place_y),
-              v->droppable ? LOOK_LIT : LOOK_PLAIN, BODY, v->droppable ? 0.85 : 0.45);
+    draw_item(v, cr, widget, v->place_kind, dx + drawn_origin(v, v->place_x),
+              dy + drawn_origin(v, v->place_y), v->droppable ? LOOK_LIT : LOOK_PLAIN,
+              v->droppable ? 0.85 : 0.45);
+}
+
+/* The flags that name the inputs of a blend node on the canvas, whose top-left corner is
+ * at (x, y): one above the node for its upper input and one below it for its lower, each
+ * on a stem from its dot. The node has no room for them inside. */
+static void draw_flags(cairo_t *cr, GtkWidget *widget, double x, double y)
+{
+    for (int port = 0; port < NODE_INPUTS; port++) {
+        char *markup = g_strdup_printf("<span size=\"x-small\">%s</span>", blend_inputs[port]);
+        PangoLayout *name = gtk_widget_create_pango_layout(widget, NULL);
+        pango_layout_set_markup(name, markup, -1);
+        g_free(markup);
+        int name_w, name_h;
+        pango_layout_get_pixel_size(name, &name_w, &name_h);
+        double px, py, r = 3, w = name_w + 8, left = x - PORT_R;
+        double top = port == 0 ? y - FLAG_GAP - FLAG_H : y + NODE_H + FLAG_GAP;
+        port_offset(KIND_BLEND, port, &px, &py);
+
+        set_colour(cr, 0x5d626b);
+        cairo_rectangle(cr, x + px - 0.5, MIN(top, y + py), 1, fabs(top - y - py));
+        cairo_fill(cr);
+        cairo_new_sub_path(cr);
+        cairo_arc(cr, left + w - r, top + r, r, -G_PI_2, 0);
+        cairo_arc(cr, left + w - r, top + FLAG_H - r, r, 0, G_PI_2);
+        cairo_arc(cr, left + r, top + FLAG_H - r, r, G_PI_2, G_PI);
+        cairo_arc(cr, left + r, top + r, r, G_PI, 3 * G_PI_2);
+        cairo_close_path(cr);
+        set_colour(cr, 0x1c1d20);
+        cairo_fill(cr);
+        /* Dimmer than a wire, which may cross them. */
+        set_colour(cr, 0x8b9095);
+        cairo_move_to(cr, left + 4, top + (FLAG_H - name_h) / 2.0);
+        pango_cairo_show_layout(cr, name);
+        g_object_unref(name);
+    }
+}
+
+/* The open menu: the modes one under another, the node's own ticked and the one under
+ * the pointer lit. */
+static void draw_menu(Viewer *v, cairo_t *cr, GtkWidget *widget)
+{
+    double x, y;
+    menu_corner(v, &x, &y);
+    cairo_rectangle(cr, x + 0.5, y + 0.5, MENU_W - 1, MODES * MENU_ROW - 1);
+    set_colour(cr, 0x2b2b2e);
+    cairo_fill_preserve(cr);
+    set_colour(cr, 0x7a808a);
+    cairo_set_line_width(cr, 1);
+    cairo_stroke(cr);
+    for (int mode = 0; mode < MODES; mode++) {
+        double top = y + mode * MENU_ROW, mid = top + MENU_ROW / 2.0;
+        if (mode == v->menu_row) {
+            cairo_rectangle(cr, x + 1, top + 1, MENU_W - 2, MENU_ROW - 2);
+            set_colour(cr, 0x2f6fb5);
+            cairo_fill(cr);
+        }
+        set_colour(cr, mode == v->menu_row ? COLOUR_LIT : 0xececec);
+        if (mode == (int)v->menu->mode) {
+            cairo_move_to(cr, x + 7, mid);
+            cairo_line_to(cr, x + 10.5, mid + 3.5);
+            cairo_line_to(cr, x + 16, mid - 4);
+            cairo_set_line_width(cr, 1.5);
+            cairo_stroke(cr);
+        }
+        PangoLayout *name = gtk_widget_create_pango_layout(widget, modes[mode]);
+        int name_h;
+        pango_layout_get_pixel_size(name, NULL, &name_h);
+        cairo_move_to(cr, x + 23, mid - name_h / 2.0);
+        pango_cairo_show_layout(cr, name);
+        g_object_unref(name);
+    }
 }
 
 /* Draw the wires in the path with one look: either the dark edges that make them show
@@ -525,12 +1004,25 @@ static void draw_wires(Viewer *v, cairo_t *cr)
     }
 }
 
-/* Leave a node on the canvas, on top, with its top-left corner drawn at (x, y). */
-static void add_node(Viewer *v, double x, double y)
+/* Leave a node of some kind on the canvas, on top, with its top-left corner drawn at (x, y). */
+static void add_node(Viewer *v, Kind kind, double x, double y)
 {
     Node *node = g_new0(Node, 1);
+    node->kind = kind;
+    node->strength = STRENGTH;
     set_node_corner(v, node, x, y);
     g_ptr_array_add(v->nodes, node);
+}
+
+/* Put a node on top of the others, which among preview nodes makes it the one that shows. */
+static void raise_node(Viewer *v, Node *node)
+{
+    guint index;
+    g_ptr_array_find(v->nodes, node, &index);
+    g_ptr_array_steal_index(v->nodes, index);
+    g_ptr_array_add(v->nodes, node);
+    if (node->kind == KIND_PREVIEW)
+        update_shown(v);
 }
 
 /* Take a node off the canvas, along with the wires into it and out of it. */
@@ -545,12 +1037,16 @@ static void remove_node(Viewer *v, Node *node)
     }
     if (v->picked_node == node)
         v->picked_node = NULL;
+    if (v->typing == node)
+        v->typing = NULL;
+    if (v->menu == node)
+        v->menu = NULL;
     if (v->lit == node)
         v->lit = NULL;
     if (v->hot.node == node)
         v->hot.node = NULL;
     g_ptr_array_remove(v->nodes, node);
-    gtk_widget_queue_draw(v->area);
+    update_shown(v);
     /* A node that goes while it is being moved leaves the button with nothing to do. */
     if (dragged)
         end_drag(v);
@@ -565,20 +1061,31 @@ static gboolean on_draw(GtkWidget *area, cairo_t *cr, Viewer *v)
     cairo_set_source_rgb(cr, 0.13, 0.13, 0.14);
     cairo_paint(cr);
 
-    cairo_save(cr);
-    cairo_translate(cr, drawn_origin(v, v->ox), drawn_origin(v, v->oy));
-    cairo_scale(cr, s, s);
-    cairo_set_source_surface(cr, v->image, 0, 0);
-    cairo_pattern_t *pattern = cairo_get_source(cr);
-    cairo_pattern_set_extend(pattern, CAIRO_EXTEND_PAD);
-    /* Show real pixels when magnified, and average them properly when shrunk. */
-    cairo_pattern_set_filter(pattern, v->zoom >= 2   ? CAIRO_FILTER_NEAREST
-                                      : v->zoom >= 1 ? CAIRO_FILTER_BILINEAR
-                                                     : CAIRO_FILTER_GOOD);
-    cairo_rectangle(cr, 0, 0, v->img_w, v->img_h);
-    cairo_fill(cr);
-    cairo_restore(cr);
+    if (v->shown) {
+        cairo_save(cr);
+        cairo_translate(cr, drawn_origin(v, v->ox), drawn_origin(v, v->oy));
+        cairo_scale(cr, s, s);
+        cairo_set_source_surface(cr, v->shown, 0, 0);
+        cairo_pattern_t *pattern = cairo_get_source(cr);
+        cairo_pattern_set_extend(pattern, CAIRO_EXTEND_PAD);
+        /* Show real pixels when magnified, and average them properly when shrunk. */
+        cairo_pattern_set_filter(pattern, v->zoom >= 2   ? CAIRO_FILTER_NEAREST
+                                          : v->zoom >= 1 ? CAIRO_FILTER_BILINEAR
+                                                         : CAIRO_FILTER_GOOD);
+        cairo_rectangle(cr, 0, 0, v->img_w, v->img_h);
+        cairo_fill(cr);
+        cairo_restore(cr);
+    }
 
+    /* The flags on blend nodes' inputs go underneath everything else, since they reach
+     * outside their nodes to where wires and other nodes may be. */
+    for (guint i = 0; i < v->nodes->len; i++) {
+        Node *node = g_ptr_array_index(v->nodes, i);
+        double x, y;
+        node_corner(v, node, &x, &y);
+        if (node->kind == KIND_BLEND)
+            draw_flags(cr, area, x, y);
+    }
     /* Wires run from dot to dot wherever the nodes now are, underneath all the nodes. */
     draw_wires(v, cr);
     for (guint i = 0; i < v->nodes->len; i++) {
@@ -591,7 +1098,7 @@ static gboolean on_draw(GtkWidget *area, cairo_t *cr, Viewer *v)
         Look look = node == v->picked_node                    ? LOOK_PICKED
                     : node == v->lit && v->lit_port == BODY ? LOOK_LIT
                                                             : LOOK_PLAIN;
-        draw_node(cr, area, x, y, look, lit_port, 1);
+        draw_node(v, cr, area, node, TRUE, x, y, look, lit_port, 1);
     }
     /* The wire being pulled out ends at the pointer, or in the input it would go into. It
      * passes over the nodes, but not over the dots at its ends. */
@@ -618,6 +1125,8 @@ static gboolean on_draw(GtkWidget *area, cairo_t *cr, Viewer *v)
         cairo_restore(cr);
     }
     draw_placing(cr, area, v);
+    if (v->menu)
+        draw_menu(v, cr, area);
     return TRUE;
 }
 
@@ -664,8 +1173,40 @@ static gboolean on_button_press(GtkWidget *area, GdkEventButton *e, Viewer *v)
     if (e->type != GDK_BUTTON_PRESS || v->drag_button)
         return TRUE;
 
+    /* The second press of a double-click on a mode is meant for the menu that the first
+     * one shut, and not for whatever was underneath it. */
+    gint within, apart;
+    g_object_get(gtk_widget_get_settings(area), "gtk-double-click-time", &within,
+                 "gtk-double-click-distance", &apart, NULL);
+    gboolean again = v->mode_picked && e->time - v->mode_time <= (guint32)within &&
+                     hypot(e->x - v->mode_x, e->y - v->mode_y) <= apart;
+    v->mode_picked = FALSE;
+    if (again)
+        return TRUE;
+
+    stop_typing(v, TRUE); /* a press anywhere keeps the strength that was being typed */
     v->ptr_x = v->press_x = e->x;
     v->ptr_y = v->press_y = e->y;
+
+    /* A press anywhere shuts the open menu too. With the left button on one of its modes,
+     * it gives the node that mode and does nothing more. */
+    Node *menu = v->menu;
+    int mode = e->button == GDK_BUTTON_PRIMARY ? menu_at(v, e->x, e->y) : -1;
+    v->menu = NULL;
+    if (mode >= 0) {
+        if (mode != (int)menu->mode) {
+            menu->mode = mode;
+            update_shown(v);
+        }
+        v->mode_picked = TRUE;
+        v->mode_time = e->time;
+        v->mode_x = e->x;
+        v->mode_y = e->y;
+        gtk_widget_queue_draw(area);
+        update_lit(v);
+        return TRUE;
+    }
+
     v->moved_before = v->moved;
     v->moved = FALSE;
     double s = view_scale(v);
@@ -675,8 +1216,10 @@ static gboolean on_button_press(GtkWidget *area, GdkEventButton *e, Viewer *v)
     v->grab_y = (e->y - v->oy) / s;
 
     /* The left button on a node's output dot pulls a wire out of it. Anywhere else on a
-     * node it picks that node and moves it, held by the spot that was pressed. On a wire
-     * it picks that wire. Whatever was picked before no longer is. */
+     * node it picks that node, and slides its slider or else moves it, held by the spot
+     * that was pressed. On a wire it picks that wire. Whatever was picked before no longer
+     * is. Let go again without a drag, a press on a node's strength starts typing it, and
+     * one on the button for its menu opens that, unless it was open. */
     int part;
     Node *node = e->button == GDK_BUTTON_PRIMARY ? node_at(v, e->x, e->y, &part) : NULL;
     if (e->button == GDK_BUTTON_PRIMARY) {
@@ -691,16 +1234,20 @@ static gboolean on_button_press(GtkWidget *area, GdkEventButton *e, Viewer *v)
     } else if (node) {
         double x, y;
         node_corner(v, node, &x, &y);
-        guint index;
-        g_ptr_array_find(v->nodes, node, &index);
-        g_ptr_array_steal_index(v->nodes, index);
-        g_ptr_array_add(v->nodes, node); /* on top of the others */
+        raise_node(v, node);
         v->drag = DRAG_NODE;
         v->drag_node = node;
         v->from_x = node->x;
         v->from_y = node->y;
         v->node_dx = e->x - x;
         v->node_dy = e->y - y;
+        v->press_part = part;
+        v->menu_shut = menu == node;
+        if (part == SLIDER) {
+            v->drag = DRAG_STRENGTH;
+            v->from_strength = node->strength;
+            slide(v);
+        }
     }
     gtk_widget_queue_draw(area);
     update_lit(v);
@@ -719,6 +1266,10 @@ static void pointer_moved(Viewer *v, double x, double y)
         v->moved = TRUE;
     if (v->drag == DRAG_NODE) {
         carry_node(v);
+        return;
+    }
+    if (v->drag == DRAG_STRENGTH) {
+        slide(v);
         return;
     }
     if (v->drag == DRAG_WIRE) {
@@ -755,8 +1306,14 @@ static gboolean on_button_release(GtkWidget *area, GdkEventButton *e, Viewer *v)
     if (e->button == v->drag_button) {
         pointer_moved(v, e->x, e->y);
         /* Let go on an input, the wire stays in it, in place of any that was there. */
-        if (v->drag == DRAG_WIRE && v->lit)
+        if (v->drag == DRAG_WIRE && v->lit) {
             v->lit->in[v->lit_port] = v->drag_node;
+            update_shown(v);
+        }
+        if (v->drag == DRAG_NODE && v->press_part == FIGURE && !v->moved)
+            start_typing(v, v->drag_node);
+        if (v->drag == DRAG_NODE && v->press_part == MENU && !v->moved && !v->menu_shut)
+            v->menu = v->drag_node;
         gtk_widget_queue_draw(area);
         end_drag(v);
     }
@@ -790,16 +1347,26 @@ static gboolean on_scroll(GtkWidget *area, GdkEventScroll *e, Viewer *v)
     return TRUE;
 }
 
-static gboolean over_item(double x, double y)
+/* Where the palette shows its node of some kind: one below another. */
+static double item_y(int kind)
 {
-    return in_node(x - ITEM_X, y - ITEM_Y);
+    return ITEM_Y + kind * (NODE_H + ITEM_GAP);
 }
 
-/* The palette's node shows an open hand, which closes for as long as a node is carried. */
+/* The kind of the palette's node at (x, y), or -1. */
+static int item_at(double x, double y)
+{
+    for (int kind = 0; kind < KINDS; kind++)
+        if (in_node(x - ITEM_X, y - item_y(kind)))
+            return kind;
+    return -1;
+}
+
+/* The palette's nodes show an open hand, which closes for as long as a node is carried. */
 static void palette_changed(Viewer *v)
 {
     GdkWindow *win = gtk_widget_get_window(v->palette);
-    GdkCursor *cursor = v->placing ? v->fist : v->item_hover ? v->hand : NULL;
+    GdkCursor *cursor = v->placing ? v->fist : v->item_hover >= 0 ? v->hand : NULL;
     if (win && cursor != v->palette_cursor) {
         gdk_window_set_cursor(win, cursor);
         v->palette_cursor = cursor;
@@ -846,19 +1413,29 @@ static gboolean on_palette_draw(GtkWidget *palette, cairo_t *cr, Viewer *v)
     pango_cairo_show_layout(cr, title);
     g_object_unref(title);
 
-    Look look = v->item_hover || v->placing ? LOOK_LIT : LOOK_PLAIN;
-    draw_node(cr, palette, ITEM_X, ITEM_Y, look, BODY, 1);
+    /* The node under the pointer is lit, or the one being carried and no other. */
+    int lit = v->placing ? (int)v->place_kind : v->item_hover;
+    for (int kind = 0; kind < KINDS; kind++)
+        draw_item(v, cr, palette, kind, ITEM_X, item_y(kind),
+                  kind == lit ? LOOK_LIT : LOOK_PLAIN, 1);
     draw_placing(cr, palette, v);
     return TRUE;
 }
 
 static gboolean on_palette_press(GtkWidget *palette, GdkEventButton *e, Viewer *v)
 {
+    int kind = item_at(e->x, e->y);
+    if (e->type == GDK_BUTTON_PRESS) {
+        stop_typing(v, TRUE);
+        v->menu = NULL;
+        gtk_widget_queue_draw(v->area);
+    }
     if (e->type == GDK_BUTTON_PRESS && e->button == GDK_BUTTON_PRIMARY && !v->placing &&
-        over_item(e->x, e->y)) {
+        kind >= 0) {
         v->placing = TRUE;
+        v->place_kind = kind;
         v->place_dx = e->x - ITEM_X;
-        v->place_dy = e->y - ITEM_Y;
+        v->place_dy = e->y - item_y(kind);
         place_at(v, e->x, e->y);
     }
     return TRUE;
@@ -866,7 +1443,7 @@ static gboolean on_palette_press(GtkWidget *palette, GdkEventButton *e, Viewer *
 
 static gboolean on_palette_motion(GtkWidget *palette, GdkEventMotion *e, Viewer *v)
 {
-    gboolean hover = over_item(e->x, e->y);
+    int hover = item_at(e->x, e->y);
     gboolean changed = hover != v->item_hover;
     v->item_hover = hover;
     if (v->placing)
@@ -882,14 +1459,14 @@ static gboolean on_palette_release(GtkWidget *palette, GdkEventButton *e, Viewer
         return TRUE;
     place_at(v, e->x, e->y);
     if (v->droppable)
-        add_node(v, v->place_x, v->place_y);
+        add_node(v, v->place_kind, v->place_x, v->place_y);
     end_placing(v);
     return TRUE;
 }
 
 static gboolean on_palette_crossing(GtkWidget *palette, GdkEventCrossing *e, Viewer *v)
 {
-    v->item_hover = e->type == GDK_ENTER_NOTIFY && over_item(e->x, e->y);
+    v->item_hover = e->type == GDK_ENTER_NOTIFY ? item_at(e->x, e->y) : -1;
     /* GDK holds back the motion that crossed the palette's edge until the next event
      * arrives, so the crossing itself has to move the node. */
     if (v->placing)
@@ -908,16 +1485,29 @@ static gboolean on_palette_grab_broken(GtkWidget *palette, GdkEventGrabBroken *e
 static gboolean on_key_press(GtkWidget *window, GdkEventKey *e, Viewer *v)
 {
     double cx = v->view_w / 2.0, cy = v->view_h / 2.0;
+    /* While a strength is typed, every key goes to it and none does anything else. */
+    if (v->typing) {
+        type_key(v, e->keyval);
+        return TRUE;
+    }
     switch (e->keyval) {
     case GDK_KEY_Escape:
         /* Puts back a node that is being dragged, into the palette or to where it was,
-         * and a wire that is being pulled out. Failing those, leaves nothing picked. */
+         * a wire that is being pulled out, and a slider that is being slid. Failing
+         * those, shuts the open menu, and failing that leaves nothing picked. */
         if (v->placing) {
             end_placing(v);
-        } else if (v->drag == DRAG_NODE || v->drag == DRAG_WIRE) {
+        } else if (v->menu && !v->drag_button) {
+            v->menu = NULL;
+            gtk_widget_queue_draw(v->area);
+            update_lit(v);
+        } else if (v->drag == DRAG_NODE || v->drag == DRAG_WIRE || v->drag == DRAG_STRENGTH) {
             if (v->drag == DRAG_NODE) {
                 v->drag_node->x = v->from_x;
                 v->drag_node->y = v->from_y;
+            } else if (v->drag == DRAG_STRENGTH) {
+                v->drag_node->strength = v->from_strength;
+                update_shown(v);
             }
             gtk_widget_queue_draw(v->area);
             end_drag(v);
@@ -936,7 +1526,7 @@ static gboolean on_key_press(GtkWidget *window, GdkEventKey *e, Viewer *v)
         if (v->picked.node) {
             v->picked.node->in[v->picked.port] = NULL;
             v->picked.node = NULL;
-            gtk_widget_queue_draw(v->area);
+            update_shown(v);
             update_lit(v);
         } else if (v->picked_node) {
             remove_node(v, v->picked_node);
@@ -973,6 +1563,8 @@ static void on_realize(GtkWidget *area, Viewer *v)
     v->fist = gdk_cursor_new_from_name(display, "grabbing");
     v->cross = gdk_cursor_new_from_name(display, "crosshair");
     v->point = gdk_cursor_new_from_name(display, "pointer");
+    v->slide = gdk_cursor_new_from_name(display, "ew-resize");
+    v->text = gdk_cursor_new_from_name(display, "text");
     update_cursor(v);
 }
 
@@ -992,13 +1584,32 @@ int main(int argc, char **argv)
     }
 
     Viewer v = {0};
-    v.image = gdk_cairo_surface_create_from_pixbuf(pixbuf, 1, NULL);
     v.img_w = gdk_pixbuf_get_width(pixbuf);
     v.img_h = gdk_pixbuf_get_height(pixbuf);
+    /* The image in the one format that blending reads and writes, whatever the file's. */
+    cairo_surface_t *loaded = gdk_cairo_surface_create_from_pixbuf(pixbuf, 1, NULL);
+    v.image = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, v.img_w, v.img_h);
+    double shrink = MIN((double)THUMB_W / v.img_w, (double)THUMB_H / v.img_h);
+    v.thumb = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, MAX(round(v.img_w * shrink), 1),
+                                         MAX(round(v.img_h * shrink), 1));
+    for (int small = 0; small < 2; small++) {
+        cairo_t *cr = cairo_create(small ? v.thumb : v.image);
+        if (small)
+            cairo_scale(cr, shrink, shrink);
+        cairo_set_source_surface(cr, loaded, 0, 0);
+        cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+        cairo_paint(cr);
+        cairo_destroy(cr);
+    }
+    cairo_surface_destroy(loaded);
+    cairo_surface_flush(v.image);
+    v.shown = cairo_surface_reference(v.image);
     v.name = g_path_get_basename(argv[1]);
     v.zoom = 1;
     v.nodes = g_ptr_array_new_with_free_func(g_free);
     v.lit_port = BODY;
+    v.menu_row = -1;
+    v.item_hover = -1;
     cairo_surface_t *nowhere = cairo_image_surface_create(CAIRO_FORMAT_A8, 1, 1);
     v.probe = cairo_create(nowhere);
     cairo_surface_destroy(nowhere);
@@ -1051,7 +1662,11 @@ int main(int argc, char **argv)
     g_clear_object(&v.fist);
     g_clear_object(&v.cross);
     g_clear_object(&v.point);
+    g_clear_object(&v.slide);
+    g_clear_object(&v.text);
     cairo_destroy(v.probe);
+    g_clear_pointer(&v.shown, cairo_surface_destroy);
+    cairo_surface_destroy(v.thumb);
     cairo_surface_destroy(v.image);
     g_ptr_array_unref(v.nodes);
     g_free(v.name);

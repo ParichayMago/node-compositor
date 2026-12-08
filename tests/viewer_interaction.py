@@ -24,7 +24,8 @@ IMAGE = os.path.join(ROOT, "fixtures", "still.png")
 IMAGE_W, IMAGE_H = 144, 96
 ZOOM_STEP = 1.2
 PALETTE_W = 152
-ITEM_X, ITEM_Y = 16 - PALETTE_W, 44  # the palette's node, in canvas coordinates
+ITEM_X = 16 - PALETTE_W  # the palette's nodes, in canvas coordinates...
+IMAGE_Y, ITEM_Y, PREVIEW_Y = 44, 96, 148  # ...of which the Blend node is the one most checks use
 NODE_W, NODE_H, NODE_RADIUS = 120, 40, 6
 NODE_EDGE = bytes((0x7A, 0x80, 0x8A))  # outline of a node on the canvas
 NODE_LIT = bytes((0xFF, 0xFF, 0xFF))  # its outline under the pointer
@@ -34,6 +35,15 @@ PORT_R = 5  # radius of the dots on a node's left and right edges
 OUTPUT = 2  # the number of a node's output dot, after its two inputs
 DOT = bytes((0xAE, 0xB4, 0xBF))
 DOT_LIT = bytes((0xFF, 0xD1, 0x66))  # a dot that a wire would come out of or go into
+SLIDER_X, SLIDER_Y = 10, 32  # where the track of a Blend node's slider starts, a pixel a percent
+KNOB = bytes((0xEC, 0xEC, 0xEC))  # the knob on that track
+KNOB_LIT = DOT_LIT  # the knob under the pointer or in its grip
+FIGURE_X, FIGURE_Y = 77, 7  # the corner of the box that a Blend node's strength is typed into
+BUTTON = (69, 15)  # the middle of the button that opens a Blend node's menu of modes
+MENU_X, MENU_Y, MENU_W, MENU_ROW = 6, 25, 84, 20  # where that menu opens, and the size of a mode in it
+MODES = ("normal", "multiply", "screen")  # in the menu's order
+FLAG = bytes((0x1C, 0x1D, 0x20))  # behind the names of a Blend node's inputs, above and below it
+FLAG_REACH = 13  # how far above and below the node those flags reach
 
 
 def xdo(*args):
@@ -173,9 +183,11 @@ def outlines(rows, colour, width=1):
             rows_down = [top + i + j for i in range(width) for j in (0, NODE_H - 1)]
             if not all(edge(x, row) for x in run for row in rows_down):
                 continue
-            # The dots leave the middle of the left edge and the top of the right edge bare.
+            # The dots leave the top of the right edge bare, and of the left edge either the
+            # middle or, on a node with one input, the parts above and below it.
             for x in range(max(start - NODE_RADIUS - 2, 0), min(start, w - NODE_W + 1)):
-                if side(x, y + NODE_H // 2) and side(x + NODE_W - 1, y + NODE_RADIUS + 2):
+                bare = side(x, y + NODE_H // 2) or (side(x, y + 8) and side(x, y + NODE_H - 8))
+                if bare and side(x + NODE_W - 1, y + NODE_RADIUS + 2):
                     found.append((x, y))
     return found
 
@@ -195,9 +207,10 @@ def picked_shown(rows):
     return outlines(rows, NODE_PICKED, PICKED_W)
 
 
-def node_box(corner, picked=False):
-    """Rectangle (left, top, right, bottom) that the node at a corner is drawn in, dots and all."""
-    grown = PICKED_W // 2 if picked else 0
+def node_box(corner, picked=False, flags=False):
+    """Rectangle (left, top, right, bottom) that the node at a corner is drawn in, dots and all,
+    and with the flags on its inputs if it is a Blend node on the canvas."""
+    grown = FLAG_REACH if flags else PICKED_W // 2 if picked else 0
     return (
         corner[0] - PORT_R,
         corner[1] - grown,
@@ -206,11 +219,12 @@ def node_box(corner, picked=False):
     )
 
 
-def dot(corner, port):
-    """The pixel at the centre of one of the dots of the node at a corner."""
+def dot(corner, port, inputs=2):
+    """The pixel at the centre of one of the dots of the node at a corner, which is a Blend
+    node, with two inputs, unless told otherwise."""
     if port == OUTPUT:
         return (corner[0] + NODE_W, corner[1] + NODE_H // 2)
-    return (corner[0], corner[1] + 12 + 16 * port)
+    return (corner[0], corner[1] + NODE_H // 2 - 8 * (inputs - 1) + 16 * port)
 
 
 def dot_colour(rows, corner, port):
@@ -261,10 +275,10 @@ def wire_look(rows, point):
     return "plain" if min(r, g, b) >= 0xC0 else None
 
 
-def wire_into(rows, corner, port):
+def wire_into(rows, corner, port, inputs=2):
     """Whether a wire arrives at an input dot of the node at a corner: something light just
     left of the dot."""
-    x0, y0 = dot(corner, port)
+    x0, y0 = dot(corner, port, inputs)
     around = [(x, y) for x in range(max(x0 - 9, 0), x0 - 2) for y in range(y0 - 9, y0 + 10)]
     return any(
         6 <= math.hypot(x - x0, y - y0) <= 9 and max(rows[y][x * 3 : x * 3 + 3]) >= 150 for x, y in around
@@ -408,7 +422,7 @@ def palette_checks(win, cursor, opened):
         return lambda rows: changed_bounds(rows[below:], before[below:])
 
     # The palette's node shows an open hand and the rest of the palette does not.
-    win.move(ITEM_X + 30, ITEM_Y + NODE_H + 30)
+    win.move(ITEM_X + 30, ITEM_Y + NODE_H + 6)
     cursor.expect_plain("beside the palette's node")
     empty, palette = win.settled(), win.capture(palette=True)
     assert nodes_shown(empty) == []
@@ -536,8 +550,8 @@ def node_checks(win, cursor, a, b):
         cursor.expect("grab", "after dragging a node")
         shows(a, b, what=f"after dragging a node by {spot}")
     win.move(*empty)
-    there = node_box(b, picked=True)  # the last node dragged is still picked
-    moved = tuple((min, min, max, max)[i](node_box(start)[i], there[i]) for i in range(4))
+    there = node_box(b, flags=True)
+    moved = tuple((min, min, max, max)[i](node_box(start, flags=True)[i], there[i]) for i in range(4))
     win.wait_for(moved, "all that moving a node changed", lambda rows: changed_bounds(rows, before))
 
     # The empty canvas still pans, taking the nodes with the image.
@@ -1133,6 +1147,401 @@ def node_pick_checks(win, cursor, nodes):
     shows(nodes, (fresh, target, 0), what="after wiring a new node to the freed input")
 
 
+def faded(source, background, keep):
+    """What the canvas shows where an image is mixed with nothing, which keeps so many
+    percent of the image and lets the background through the rest: rows of colour values."""
+    alpha = (255 * keep + 50) // 100
+    through = [value * (255 - alpha) / 255 for value in background]
+    return [[(value * keep + 50) // 100 + through[i % 3] for i, value in enumerate(row)] for row in source]
+
+
+def doubled(source, mode, percent):
+    """What the canvas shows where a mode mixes an image with a second copy of itself at
+    a strength: rows of pixels."""
+
+    def mixed(value):
+        product = (value * value + 127) // 255
+        other = {"normal": value, "multiply": product, "screen": 2 * value - product}[mode]
+        return (value * (100 - percent) + other * percent + 50) // 100
+
+    return [bytes(mixed(value) for value in row) for row in source]
+
+
+def flag_widths(rows, corner):
+    """How wide the flags above and below the node at a corner are: 0 where there is none."""
+    widths = []
+    for y in (corner[1] - FLAG_REACH + 5, corner[1] + NODE_H + FLAG_REACH - 6):
+        left = corner[0] - PORT_R
+        behind = [x for x in range(left, left + 60) if rows[y][x * 3 : x * 3 + 3] == FLAG]
+        widths.append(behind[-1] + 1 - left if behind and behind[0] == left else 0)
+    return tuple(widths)
+
+
+def knob(rows, corner):
+    """The strength, in percent, that the slider of the Blend node at a corner is drawn at,
+    and whether its knob is lit."""
+    row = rows[corner[1] + SLIDER_Y]
+    colours = {x: row[x * 3 : x * 3 + 3] for x in range(corner[0] + 4, corner[0] + NODE_W - 4)}
+    found = [x for x, colour in colours.items() if colour in (KNOB, KNOB_LIT)]
+    assert found, "the slider has no knob"
+    return (found[0] + found[-1] + 1) // 2 - corner[0] - SLIDER_X, colours[found[0]] == KNOB_LIT
+
+
+def blend_checks(win, cursor, nodes, source, opened):
+    """The canvas shows what is wired into a Preview node: the image, from an Image node, or
+    two inputs mixed by a Blend node, at the strength its slider is set to."""
+    left, top = opened[:2]
+    rest = (300, 560)  # a place on the canvas with nothing near it
+    first, second, blend, preview = (40, 60), (40, 140), (300, 100), (560, 100)
+    blank = [win.background * IMAGE_W] * IMAGE_H
+
+    def body(corner):
+        """A point on the node at a corner that is on none of its dots, nor on a slider."""
+        return (corner[0] + NODE_W // 2, corner[1] + 12)
+
+    def place(item_y, corner):
+        win.drag((ITEM_X + 30, item_y + 12), (corner[0] + 30, corner[1] + 12))
+        win.move(*rest)
+
+    def wire(start, end):
+        win.drag(dot(start, OUTPUT), end)
+        win.move(*rest)
+
+    def remove(corner):
+        win.move(*body(corner))
+        xdo("click", 1)
+        xdo("key", "Delete")
+        win.move(*rest)
+
+    def image(rows):
+        """The part of the canvas where the image is."""
+        return [row[left * 3 : (left + IMAGE_W) * 3] for row in rows[top : top + IMAGE_H]]
+
+    def shows(expected, what):
+        """Wait for the image's place to show these rows exactly."""
+        win.wait_for(True, what, lambda rows: image(rows) == expected)
+
+    def shows_faded(keep, what):
+        """Wait for it to show so many percent of the image, to within a rounding."""
+        wanted = faded(source, win.background, keep)
+
+        def furthest(rows):
+            pairs = zip(image(rows), wanted)
+            return max(abs(a - b) for row, want in pairs for a, b in zip(row, want))
+
+        win.wait_for(True, what, lambda rows: furthest(rows) <= 1)
+
+    def slider(percent):
+        """The point on the Blend node's slider that stands for a strength."""
+        return (blend[0] + SLIDER_X + percent, blend[1] + SLIDER_Y)
+
+    def slid(percent, what, lit=True):
+        win.wait_for((percent, lit), what, lambda rows: knob(rows, blend))
+
+    def figure():
+        """A point on the Blend node's strength in figures."""
+        return (blend[0] + FIGURE_X + 18, blend[1] + FIGURE_Y + 8)
+
+    def typing(rows):
+        """Whether that strength is in the box it is typed into."""
+        x, y = blend[0] + FIGURE_X + 3, blend[1] + FIGURE_Y
+        return rows[y][x * 3 : x * 3 + 3] == NODE_PICKED
+
+    def type_strength(*keys):
+        """Click the strength and press some keys."""
+        win.move(*figure())
+        xdo("click", 1)
+        win.wait_for(True, "after clicking a strength", typing)
+        for key in keys:
+            xdo("key", key)
+
+    def button():
+        """The middle of the button for the Blend node's menu."""
+        return (blend[0] + BUTTON[0], blend[1] + BUTTON[1])
+
+    def menu(rows):
+        """Whether that menu is open: its top edge shows below the node's name."""
+        x, y = blend[0] + MENU_X + MENU_W // 2, blend[1] + MENU_Y
+        return rows[y][x * 3 : x * 3 + 3] == NODE_EDGE
+
+    def open_menu():
+        win.move(*button())
+        xdo("click", 1)
+        win.wait_for(True, "after clicking the button for a menu", menu)
+
+    def pick(mode, clicks=1):
+        """Open the menu and click a mode in it."""
+        open_menu()
+        win.move(blend[0] + MENU_X + MENU_W // 2, blend[1] + MENU_Y + MENU_ROW * MODES.index(mode) + 10)
+        cursor.expect("pointer", "pointing at a mode")
+        xdo("click", "--repeat", clicks, "--delay", 60, 1)
+        win.wait_for(False, f"after picking {mode}", menu)
+        win.move(*rest)
+
+    # Starting again with nothing on the canvas, which shows the image at actual size.
+    for corner in nodes:
+        remove(corner)
+    win.wait_for([], "after removing every node", nodes_shown)
+    shows(source, "with no nodes")
+
+    # Each of the palette's three nodes shows an open hand and leaves its own kind of node.
+    for item_y in (IMAGE_Y, ITEM_Y, PREVIEW_Y):
+        win.move(ITEM_X + 30, item_y + 12)
+        cursor.expect("grab", "over each of the palette's nodes")
+    place(IMAGE_Y, first)
+    place(IMAGE_Y, second)
+    place(PREVIEW_Y, preview)
+    win.wait_for([first, second, preview], "after dropping image and preview nodes", nodes_shown)
+    shows(source, "with a Preview node that has no wire")
+    before = win.settled()
+
+    # An Image node has no input for a wire to go into, and a Preview node no output to
+    # pull one out of: a drag from where that would be moves the node.
+    wire(first, (second[0], second[1] + NODE_H // 2))
+    assert win.settled() == before, "a wire went into an Image node"
+    edge = (preview[0] + NODE_W - 2, preview[1] + NODE_H // 2)
+    win.drag(edge, (edge[0] + 20, edge[1] + 10))
+    preview = (preview[0] + 20, preview[1] + 10)
+    win.wait_for([first, second, preview], "after dragging a Preview node by its right edge", nodes_shown)
+    into = dot(preview, 0, inputs=1)
+
+    # Wired straight into the Preview node, the image shows as it is.
+    wire(first, into)
+    assert wire_into(win.settled(), preview, 0, inputs=1), "no wire into the Preview node"
+    shows(source, "an Image node wired to the Preview node")
+
+    # Through a new Blend node, with nothing in its other input, half of it shows: the
+    # slider starts in the middle.
+    place(ITEM_Y, blend)
+    wire(first, dot(blend, 0))
+    wire(blend, into)
+    slid(50, "a new Blend node", lit=False)
+    shows_faded(50, "an image mixed with nothing at half strength")
+
+    # The Blend node's inputs are named on flags above and below its left end, the lower
+    # with the longer name, and those of the other nodes are not.
+    placed = win.settled()
+    flags = flag_widths(placed, blend)
+    assert 0 < flags[0] < flags[1], f"flags {flags} on a Blend node's inputs"
+    assert [flag_widths(placed, corner) for corner in (first, second, preview)] == [(0, 0)] * 3
+    # A Blend node being carried from the palette has none yet.
+    carried = (150, 300)
+    win.move(ITEM_X + 30, ITEM_Y + 12)
+    xdo("mousedown", 1)
+    win.move(carried[0] + 30, carried[1] + 12)
+    win.wait_for(node_box(carried), "carrying a Blend node", lambda rows: changed_bounds(rows, placed))
+    xdo("key", "Escape")
+    xdo("mouseup", 1)
+    win.move(*rest)
+    win.wait_for(None, "after putting a Blend node back", lambda rows: changed_bounds(rows, placed))
+
+    # Mixed with a second copy of itself, at any strength, it is the image again exactly.
+    wire(second, dot(blend, 1))
+    shows(source, "an image mixed with a second copy at half strength")
+
+    # The slider's knob lights up under the pointer, between arrows, and the node does not.
+    win.move(*slider(30))
+    slid(50, "pointing at a slider")
+    cursor.expect("ew-resize", "pointing at a slider")
+    assert lit_shown(win.capture()) == [], "the node is lit as well as its slider"
+
+    # Pressed, the knob comes to the pointer and follows it, and the node is picked and stays put.
+    xdo("mousedown", 1)
+    slid(30, "pressing a slider")
+    win.move(blend[0] + SLIDER_X + 80, blend[1] - 30)
+    slid(80, "sliding")
+    cursor.expect("ew-resize", "sliding")
+    win.wait_for([blend], "sliding", picked_shown)
+    xdo("mouseup", 1)
+    win.move(*rest)
+    slid(80, "after sliding", lit=False)
+    cursor.expect("grab", "after sliding")
+    win.wait_for(sorted([first, second, blend, preview]), "after sliding", nodes_shown)
+    shows(source, "an image mixed with a second copy at another strength")
+
+    # Without the second copy, what is left of the image is what the slider has not taken.
+    win.move(*wire_middle(second, blend, 1))
+    xdo("click", 1)
+    xdo("key", "Delete")
+    win.move(*rest)
+    shows_faded(20, "after removing the wire into a Blend node's second input")
+
+    # The slider stops at its ends: all of the second input, which is nothing, or none.
+    win.drag(slider(80), slider(140))
+    slid(100, "a slider taken past its right end", lit=False)
+    shows(blank, "nothing at full strength")
+    win.drag(slider(100), slider(-40))
+    slid(0, "a slider taken past its left end", lit=False)
+    shows(source, "nothing at no strength")
+
+    # Escape puts a slider back where it was.
+    win.move(*slider(0))
+    xdo("mousedown", 1)
+    win.move(*slider(60))
+    slid(60, "sliding before Escape")
+    shows_faded(40, "sliding before Escape")
+    xdo("key", "Escape")
+    shows(source, "after pressing Escape on a slider")
+    win.move(*slider(70))
+    xdo("mouseup", 1)
+    slid(0, "after letting go of a slider put back")
+    win.drag(slider(0), slider(60))
+    win.move(*rest)
+    shows_faded(40, "after sliding again")
+
+    # The strength in figures shows a text cursor, and the node does not light up there.
+    win.move(*figure())
+    cursor.expect("text", "pointing at a strength")
+    resting = win.settled()
+    assert lit_shown(resting) == [] and not typing(resting)
+
+    # A click there starts typing, which changes nothing until Enter gives the node what
+    # was typed in place of what it had.
+    type_strength("2", "5")
+    typed = win.settled()
+    assert knob(typed, blend) == (60, False), "typing moved the slider before Enter"
+    assert picked_shown(typed) == [blend] and typing(typed)
+    xdo("key", "Return")
+    slid(25, "after typing a strength", lit=False)
+    shows_faded(75, "after typing a strength")
+    win.wait_for(False, "after typing a strength", typing)
+
+    # The digits go to the strength, not to the keys that zoom, and stop at 100.
+    type_strength("1", "0", "0")
+    win.settled()
+    assert win.zoom_percent() == 100, win.zoom_percent()
+    xdo("key", "KP_Enter")
+    slid(100, "after typing 100", lit=False)
+    shows(blank, "after typing 100")
+    type_strength("4", "0", "Return")
+    slid(40, "after typing 40", lit=False)
+    type_strength("2", "5", "0", "Return")
+    slid(100, "after typing 250", lit=False)
+
+    # Escape gives up what was typed, and leaves the node picked.
+    type_strength("7", "Escape")
+    win.wait_for(False, "after pressing Escape on a typed strength", typing)
+    slid(100, "after pressing Escape on a typed strength", lit=False)
+    win.wait_for([blend], "after pressing Escape on a typed strength", picked_shown)
+
+    # Backspace and Delete take digits off rather than the node, and Enter with none typed
+    # leaves the strength alone.
+    type_strength("3", "5", "BackSpace", "0", "Return")
+    slid(30, "after correcting a typed strength", lit=False)
+    type_strength("Delete", "Delete", "BackSpace", "Return")
+    win.wait_for(False, "after typing no strength", typing)
+    slid(30, "after typing no strength", lit=False)
+    win.wait_for(sorted([first, second, blend, preview]), "after typing no strength", nodes_shown)
+
+    # A press anywhere else keeps what was typed.
+    type_strength("6", "0")
+    win.move(*rest)
+    xdo("click", 1)
+    win.wait_for(False, "after clicking away from a typed strength", typing)
+    slid(60, "after clicking away from a typed strength", lit=False)
+    shows_faded(40, "after clicking away from a typed strength")
+
+    # A drag from the strength moves the node, as from the rest of it, and types nothing.
+    win.drag(figure(), (figure()[0] + 30, figure()[1] + 20))
+    blend = (blend[0] + 30, blend[1] + 20)
+    win.wait_for([blend], "after dragging a node by its strength", picked_shown)
+    assert not typing(win.settled()), "a drag from a strength started typing"
+    assert flag_widths(win.settled(), blend) == flags, "the flags did not move with their node"
+    win.drag(figure(), (figure()[0] - 30, figure()[1] - 20))
+    blend = (blend[0] - 30, blend[1] - 20)
+    win.move(*rest)
+    win.wait_for([blend], "after dragging a node back by its strength", picked_shown)
+    slid(60, "after dragging a node by its strength", lit=False)
+
+    # The button beside the node's mode shows a pointing hand, and a click on it opens the
+    # menu of modes. Pointing at one changes nothing.
+    wire(second, dot(blend, 1))
+    shows(source, "an image mixed with a second copy again")
+    win.move(*button())
+    cursor.expect("pointer", "pointing at the button for a menu")
+    assert not menu(win.settled()), "the menu is open before a click"
+    open_menu()
+    win.move(blend[0] + MENU_X + MENU_W // 2, blend[1] + MENU_Y + MENU_ROW + 10)
+    cursor.expect("pointer", "pointing at a mode")
+    assert image(win.settled()) == source, "pointing at a mode changed what shows"
+
+    # A click on a mode shuts the menu and what shows follows at once, at the node's strength.
+    xdo("click", 1)
+    win.wait_for(False, "after picking a mode", menu)
+    shows(doubled(source, "multiply", 60), "an image multiplied with a second copy")
+    win.move(*rest)
+    win.wait_for(sorted([first, second, blend, preview]), "after picking a mode", nodes_shown)
+    slid(60, "after picking a mode", lit=False)
+    type_strength("1", "0", "0", "Return")
+    shows(doubled(source, "multiply", 100), "an image multiplied with a second copy in full")
+    pick("screen")
+    shows(doubled(source, "screen", 100), "an image screened with a second copy in full")
+    type_strength("3", "5", "Return")
+    shows(doubled(source, "screen", 35), "an image screened with a second copy")
+
+    # Escape shuts the menu and nothing else, as do a click on the button again and a
+    # press anywhere else. A click elsewhere on the node does not open it.
+    open_menu()
+    xdo("key", "Escape")
+    win.wait_for(False, "after pressing Escape on a menu", menu)
+    win.wait_for([blend], "after pressing Escape on a menu", picked_shown)
+    open_menu()
+    xdo("click", 1)
+    win.wait_for(False, "after clicking the button of an open menu", menu)
+    open_menu()
+    win.move(*rest)
+    xdo("click", 1)
+    win.wait_for(False, "after clicking away from a menu", menu)
+    win.move(*body(blend))
+    xdo("click", 1)
+    win.move(*rest)
+    win.wait_for([blend], "after clicking a Blend node", picked_shown)
+    assert not menu(win.settled()), "a click on a node's name opened its menu"
+    shows(doubled(source, "screen", 35), "after shutting a menu without picking a mode")
+
+    # With nothing in the second input, screening leaves the image and multiplying nothing.
+    win.move(*wire_middle(second, blend, 1))
+    xdo("click", 1)
+    xdo("key", "Delete")
+    win.move(*rest)
+    shows(source, "an image screened with nothing")
+    pick("multiply")
+    shows_faded(65, "an image multiplied with nothing")
+
+    # A double-click on a mode picks it and does no more: it neither fits the canvas nor
+    # reaches the slider underneath.
+    pick("normal", clicks=2)
+    win.settled()
+    assert win.zoom_percent() == 100, win.zoom_percent()
+    slid(35, "after double-clicking a mode", lit=False)
+    shows_faded(65, "an image mixed with nothing again")
+    type_strength("6", "0", "Return")
+    win.move(*rest)
+    shows_faded(40, "after typing a strength again")
+
+    # Of two Preview nodes with wires into them, the one on top shows: the newer one, until
+    # the other is pressed.
+    newer = (560, 200)
+    place(PREVIEW_Y, newer)
+    wire(first, dot(newer, 0, inputs=1))
+    shows(source, "a second Preview node")
+    win.move(*body(preview))
+    xdo("click", 1)
+    win.move(*rest)
+    shows_faded(40, "after pressing the first Preview node")
+    win.move(*body(newer))
+    xdo("click", 1)
+    shows(source, "after pressing the second Preview node")
+    xdo("key", "Delete")
+    win.move(*rest)
+    shows_faded(40, "after removing the second Preview node")
+
+    # With no wire into a Preview node, the canvas goes back to the image.
+    remove(blend)
+    win.wait_for([first, second, preview], "after removing the Blend node", nodes_shown)
+    shows(source, "after removing the Blend node")
+
+
 def main():
     viewer = subprocess.Popen([os.path.join(ROOT, "build", "viewer"), IMAGE])
     try:
@@ -1298,6 +1707,7 @@ def main():
         node_checks(win, cursor, *palette_checks(win, cursor, opened))
         nodes = wire_shape_checks(win, *wire_checks(win, cursor))
         node_pick_checks(win, cursor, wire_pick_checks(win, cursor, wid, nodes))
+        blend_checks(win, cursor, nodes, source, opened)
 
         assert viewer.poll() is None, "viewer exited"
     finally:
