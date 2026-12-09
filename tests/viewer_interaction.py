@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Drives the viewer and its node palette with real pointer input and checks what they draw
 and which cursor they show, that a mask painted on the canvas keeps a blend to where the
-brush went, and that a graph comes back from the file it is saved to.
+brush went, that a graph comes back from the file it is saved to, and that what it makes of
+an image larger than the canvas is exported whole.
 
 Run through `make test`, which supplies a headless X display.
 """
@@ -54,12 +55,12 @@ FLAG = bytes((0x1C, 0x1D, 0x20))  # behind the names of a Blend node's inputs, a
 FLAG_REACH = 13  # how far above and below the node those flags reach
 GRAPH_Y = 316  # how far down the palette its nodes end, and what it shows of the graph begins
 COMMAND_Y, COMMAND_ROW = 368, 30  # the first of the buttons there, and how far down the next is
-COMMANDS = ("open", "save", "save as")  # what those buttons do, from the top
-MASK_Y = 496  # the first of the buttons under those, which are for a Blend node's mask
+COMMANDS = ("open", "save", "save as", "export")  # what those buttons do, from the top
+MASK_Y = 526  # the first of the buttons under those, which are for a Blend node's mask
 MASK_COMMANDS = ("paint", "show", "remove")
 BRUSHES = (2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256)  # how far across a brush can be
 BRUSH = 32  # how far across the brush that paints a mask is, until told otherwise
-BRUSH_Y = 602  # how far down the palette the track of the slider for that is
+BRUSH_Y = 632  # how far down the palette the track of the slider for that is
 
 
 def xdo(*args):
@@ -2068,13 +2069,13 @@ def color_checks(win, cursor, nodes, source, opened):
     shows(source, "after removing the Color node")
 
 class Session:
-    """A viewer of its own, opened on the image and on a graph file if one is given, with
-    the boxes that it opens over its window. It keeps its settings, its list of recent
-    files and the folder it last used in a folder of its own, away from those of whoever
-    runs the checks, and its boxes for choosing a file start in that folder unless the
-    viewer says otherwise."""
+    """A viewer of its own, opened on the image, or on another if one is given, and on a
+    graph file if one is given, with the boxes that it opens over its window. It keeps its
+    settings, its list of recent files and the folder it last used in a folder of its own,
+    away from those of whoever runs the checks, and its boxes for choosing a file start in
+    that folder unless the viewer says otherwise."""
 
-    def __init__(self, tmp, *graph):
+    def __init__(self, tmp, *graph, image=IMAGE):
         settings = os.path.join(tmp, "config", "glib-2.0", "settings")
         os.makedirs(settings, exist_ok=True)
         with open(os.path.join(settings, "keyfile"), "w", encoding="utf-8") as file:
@@ -2086,10 +2087,11 @@ class Session:
             XDG_DATA_HOME=os.path.join(tmp, "data"),
             XDG_STATE_HOME=os.path.join(tmp, "state"),
         )
-        self.viewer = subprocess.Popen([VIEWER, IMAGE, *graph], env=env, cwd=tmp)
+        self.name = os.path.basename(image)
+        self.viewer = subprocess.Popen([VIEWER, image, *graph], env=env, cwd=tmp)
         try:
             self.wid = xdo(
-                "search", "--sync", "--all", "--onlyvisible", "--pid", self.viewer.pid, "--name", "still.png"
+                "search", "--sync", "--all", "--onlyvisible", "--pid", self.viewer.pid, "--name", self.name
             ).split()[0]
             self.win = Window(self.wid)
             xdo("windowfocus", "--sync", self.wid)
@@ -2138,12 +2140,14 @@ class Session:
         xdo("windowfocus", "--sync", self.wid)
 
     def choose(self, title, path, what):
-        """Give a file's name to the box that asks for one, and accept it."""
+        """Give a file's name to the box that asks for one, and accept it, or accept the
+        name that the box offers if none is given."""
         chooser = self.box(title, what)
-        # A box to save with has the name ready to type over, and one to open with takes a
-        # name once it is asked to.
-        xdo("key", "ctrl+a" if title == "Save Graph" else "ctrl+l")
-        xdo("type", path)
+        # A box to save or export with has the name ready to type over, and one to open
+        # with takes a name once it is asked to.
+        if path is not None:
+            xdo("key", "ctrl+l" if title == "Open Graph" else "ctrl+a")
+            xdo("type", path)
         # It takes the name as it was typed once it has looked through the folder, which
         # takes it a moment: before that, Enter would have it finish the name off with
         # that of a file there, or do nothing. Enter is pressed again if nothing comes of
@@ -2165,7 +2169,7 @@ class Session:
     def titled(self, graph, zoom, what):
         """Wait for the window's title to name a graph, if there is one to speak of, then
         the image and the zoom."""
-        title = f"{graph} \u2014 still.png \u2014 {zoom}%" if graph else f"still.png \u2014 {zoom}%"
+        title = f"{graph} \u2014 {self.name} \u2014 {zoom}%" if graph else f"{self.name} \u2014 {zoom}%"
         deadline = time.monotonic() + 3
         while (found := xdo("getwindowname", self.wid)) != title:
             assert time.monotonic() < deadline, f"{what}: expected the title {title!r}, found {found!r}"
@@ -3377,6 +3381,301 @@ def mask_checks(cursor, source):
             session.close()
 
 
+def export_checks(cursor):
+    """What a graph makes of the image is exported to a PNG file: all of it, a pixel for
+    each of the image's, however little of the image the canvas has room for and whatever
+    the zoom, and without the nodes that lie over it there."""
+    wide, high = 1200, 800  # an image that is larger than the canvas both ways
+    rest = (300, 560)  # a place on the canvas with no node near it
+    first, blend, half, preview = (40, 60), (230, 100), (230, 200), (620, 110)
+    # No two pixels next to each other are alike, so that one out of place shows.
+    source = [
+        bytes(v for x in range(wide) for v in ((x * 7 + y * 3) & 255, (x ^ y) & 255, (x // 5 + y * 2) & 255))
+        for y in range(high)
+    ]
+    darker = doubled([bytes(range(256))], "multiply", 100)[0]
+    dark = [row.translate(darker) for row in source]
+    assert sum(a != b for a, b in zip(dark[high // 2], source[high // 2])) > wide * 2, "the blend changes little"
+
+    def command(name):
+        """The middle of one of the palette's buttons for the graph."""
+        return (ITEM_X + NODE_W // 2, COMMAND_Y + 12 + COMMAND_ROW * COMMANDS.index(name))
+
+    def body(corner):
+        """A point on the node at a corner that is on none of its dots, nor on a slider."""
+        return (corner[0] + NODE_W // 2, corner[1] + 12)
+
+    def button(rows):
+        """The part of the palette that its Export button is in."""
+        top = COMMAND_Y + COMMAND_ROW * COMMANDS.index("export")
+        return rows[top : top + 24]
+
+    def exporting(win, what):
+        """Whether the palette says that an image is being exported: the button for that
+        says so, with a bar that goes to and fro along it."""
+        win.move(*rest)
+        first = button(win.capture(palette=True))
+        if first == idle:
+            return False
+        deadline = time.monotonic() + 2
+        while button(win.capture(palette=True)) in (first, idle):
+            assert time.monotonic() < deadline, f"{what}: nothing moves on the button while an image is exported"
+            time.sleep(0.03)
+        return True
+
+    def holds(win, path, rows, what, within=0):
+        """Wait for a file to hold an image of these rows of pixels, or ones whose colour
+        values are as near them as is said, that nothing shows through, and for the
+        palette's Export button to be as it is while no image is being exported."""
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                pixbuf = GdkPixbuf.Pixbuf.new_from_file(path)
+            except GLib.Error:
+                found = f"{path} holds no image"
+            else:
+                size = (pixbuf.get_width(), pixbuf.get_height())
+                assert size == (wide, high), f"{what}: the file's image is {size}, not {(wide, high)}"
+                assert not pixbuf.get_has_alpha(), f"{what}: the file lets what is behind it show through"
+                shown = rgb_rows(pixbuf)
+                wrong = [
+                    y
+                    for y in range(high)
+                    if shown[y] != rows[y] and max(abs(a - b) for a, b in zip(shown[y], rows[y])) > within
+                ]
+                if not wrong:
+                    break
+                found = f"{len(wrong)} rows of the file are not the image's, from row {wrong[0]}"
+            assert time.monotonic() < deadline, f"{what}: {found}"
+            time.sleep(0.05)
+        win.move(*rest)
+        win.wait_for(True, f"{what}: the Export button afterwards", lambda rows: button(rows) == idle, palette=True)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        big, out, graph = os.path.join(tmp, "big.png"), os.path.join(tmp, "out"), os.path.join(tmp, "look.json")
+        os.mkdir(out)
+        idle = None  # how the palette's Export button looks while no image is being exported
+        GdkPixbuf.Pixbuf.new_from_bytes(
+            GLib.Bytes.new(b"".join(source)), GdkPixbuf.Colorspace.RGB, False, 8, wide, high, wide * 3
+        ).savev(big, "png", [], [])
+
+        session = Session(tmp, image=big)
+        try:
+            win = session.win
+            assert win.w < wide and win.h < high, "the canvas has room for all of the image"
+            session.titled(None, 100, "on opening a large image")
+            win.move(*rest)
+            win.settled()
+            idle = button(win.capture(palette=True))
+
+            # Ctrl+E asks for a file to export to, and offers a name for it. With no graph
+            # that is the image as it is, though the canvas shows only the middle of it.
+            # It is no change to the graph, so the window is named as it was.
+            xdo("key", "ctrl+e")
+            session.choose("Export Image", None, "exporting an image")
+            session.alone("after exporting an image")
+            holds(win, os.path.join(tmp, "untitled.png"), source, "an image exported with no graph")
+            session.titled(None, 100, "after exporting an image")
+
+            # The Export button asks as well, and Escape then exports nothing.
+            win.move(*command("export"))
+            cursor.expect("pointer", "pointing at the button to export")
+            xdo("click", 1)
+            session.box("Export Image", "pressing Export")
+            xdo("key", "Escape")
+            session.alone("after declining to export")
+            assert os.listdir(out) == [], os.listdir(out)
+
+            # An Image node goes into both inputs of a Blend node that multiplies them at
+            # full strength, and that into a Preview node. A second Blend node, which
+            # nothing is wired out of yet, has the image as its Base alone.
+            items = (IMAGE_Y, ITEM_Y, ITEM_Y, PREVIEW_Y)
+            for item_y, corner in zip(items, (first, blend, half, preview)):
+                win.drag((ITEM_X + 30, item_y + 12), (corner[0] + 30, corner[1] + 12))
+            win.drag(dot(first, OUTPUT), dot(blend, 0))
+            win.drag(dot(first, OUTPUT), dot(blend, 1))
+            win.drag(dot(first, OUTPUT), dot(half, 0))
+            win.drag(dot(blend, OUTPUT), dot(preview, 0, inputs=1))
+            win.move(blend[0] + BUTTON[0], blend[1] + BUTTON[1])
+            xdo("click", 1)
+            row = MENU_ROW * MODES.index("multiply") + 10
+            win.move(blend[0] + MENU_X + MENU_W // 2, blend[1] + MENU_Y + row)
+            cursor.expect("pointer", "pointing at a mode to export")
+            xdo("click", 1)
+            win.move(blend[0] + FIGURE_X + 18, blend[1] + FIGURE_Y + 8)
+            cursor.expect("text", "pointing at a strength to export")
+            xdo("click", 1)
+            xdo("key", "1", "0", "0", "Return", "Escape")
+            win.move(*rest)
+            win.settled()
+
+            # Zoomed in and moved, the canvas shows a small part of the image under the
+            # nodes. The file still has all of what the graph makes of it, and only that.
+            # A name with no ending is given a PNG image's.
+            win.scroll((500, 330), 3)
+            win.drag((500, 450), (380, 400))
+            session.titled("*Untitled", 173, "after zooming in on a graph to export")
+            win.move(*command("export"))
+            xdo("click", 1)
+            session.choose("Export Image", os.path.join(out, "dark"), "exporting a graph zoomed in")
+            session.alone("after exporting a graph zoomed in")
+            holds(win, os.path.join(out, "dark.png"), dark, "a graph exported zoomed in")
+            session.titled("*Untitled", 173, "after exporting a graph")
+
+            # Fitted to the canvas, the image shows whole but smaller than it is, and the
+            # file is no smaller for that. The box starts where the last image was exported
+            # to, so a name alone is enough, and one with another ending than a PNG image's
+            # gets that as well, since that is what the file holds.
+            xdo("key", "0")
+            session.titled("*Untitled", 74, "after fitting a graph to export")
+            xdo("key", "ctrl+e")
+            session.choose("Export Image", "small.tif", "exporting a fitted graph")
+            session.alone("after exporting a fitted graph")
+            holds(win, os.path.join(out, "small.tif.png"), dark, "a graph exported fitted to the canvas")
+
+            # While the canvas shows a mask in place of the image, the file is still the
+            # image. A name that ends as a PNG image's does, in capitals or not, is kept.
+            xdo("key", "1")
+            session.titled("*Untitled", 100, "back at actual size to export")
+            win.move(*body(blend))
+            xdo("click", 1)
+            xdo("key", "m", "v")
+            win.move(*rest)
+            win.wait_for(True, "showing a mask to export", lambda rows: rows[300][1200:1500] == b"\xff" * 300)
+            xdo("key", "ctrl+e")
+            session.choose("Export Image", "masked.PNG", "exporting while a mask shows")
+            session.alone("after exporting while a mask shows")
+            holds(win, os.path.join(out, "masked.PNG"), dark, "a graph exported while a mask shows")
+            xdo("key", "Escape", "Escape")
+
+            # The graph is saved, for another viewer to export.
+            xdo("key", "ctrl+s")
+            session.choose("Save Graph", graph, "saving a graph to export")
+            session.alone("after saving a graph to export")
+            session.titled("look.json", 100, "after saving a graph to export")
+
+            # Nothing shows through the file. Where the graph lets the canvas show through,
+            # the file has white behind it instead: the image mixed with nothing at 50% is
+            # half there all over, and the rest of the way to white.
+            win.drag(dot(half, OUTPUT), dot(preview, 0, inputs=1))
+            session.titled("*look.json", 100, "after wiring another node to export")
+            xdo("key", "ctrl+e")
+            session.choose("Export Image", "half", "exporting an image that shows through")
+            session.alone("after exporting an image that shows through")
+            paler = bytes(round(value) for value in faded([bytes(range(256))], (255, 255, 255), 50)[0])
+            pale = [row.translate(paler) for row in source]
+            holds(win, os.path.join(out, "half.png"), pale, "an image that shows through", within=1)
+
+            # With the Image node gone the graph makes nothing of the image, and the file
+            # is white all over. The name is that of a file that is there, which is
+            # replaced only if the answer is that it should be.
+            win.move(*body(first))
+            xdo("click", 1)
+            xdo("key", "Delete")
+            win.move(*rest)
+            win.settled()
+            for key in ("Escape", "alt+r"):
+                xdo("key", "ctrl+e")
+                session.choose("Export Image", "dark", "exporting over a file")
+                session.answer(key, "exporting over a file")
+                session.alone(f"after answering {key} to exporting over a file")
+                if key == "Escape":
+                    session.quiet("declining to export over a file")
+                    holds(win, os.path.join(out, "dark.png"), dark, "a file that was not to be replaced")
+            holds(win, os.path.join(out, "dark.png"), [b"\xff" * wide * 3] * high, "a graph that makes nothing")
+            assert sorted(os.listdir(out)) == ["dark.png", "half.png", "masked.PNG", "small.tif.png"], os.listdir(out)
+            assert session.viewer.poll() is None, "viewer exited"
+        finally:
+            session.close()
+
+        # A viewer that is started with a graph exports what it makes without the graph
+        # being touched. The name it offers is the graph's, with a PNG image's ending, in
+        # the graph's folder.
+        session = Session(tmp, graph, image=big)
+        try:
+            win = session.win
+            session.titled("look.json", 100, "on opening a graph to export")
+            xdo("key", "ctrl+e")
+            session.choose("Export Image", None, "exporting a graph from a file")
+            session.alone("after exporting a graph from a file")
+            holds(win, os.path.join(tmp, "look.png"), dark, "a graph from a file, exported")
+            session.titled("look.json", 100, "after exporting a graph from a file")
+        finally:
+            session.close()
+
+        # An image of many more pixels takes seconds to export, and the window goes on
+        # working meanwhile. Until the file is there the Export button says that it is on
+        # its way, and is no button: Ctrl+E asks for no other file.
+        vast = (6000, 4000)
+        huge, slow, last = (os.path.join(folder, name) for folder, name in ((tmp, "huge.png"), (out, "slow.png"), (out, "last.png")))
+        # Pixels that are alike enough to be worth packing down and unlike enough to make
+        # that slow, in a file that is not packed down at all, to be quick to make.
+        noise = os.urandom(vast[0] * vast[1] * 3).translate(bytes(value & 15 for value in range(256)))
+        GdkPixbuf.Pixbuf.new_from_bytes(
+            GLib.Bytes.new(noise), GdkPixbuf.Colorspace.RGB, False, 8, *vast, vast[0] * 3
+        ).savev(huge, "png", ["compression"], ["0"])
+        del noise
+        session = Session(tmp, image=huge)
+        try:
+            win = session.win
+            session.titled(None, 100, "on opening a vast image")
+            win.move(*rest)
+            win.settled()
+            assert button(win.capture(palette=True)) == idle, "the Export button of a viewer that exports nothing"
+            xdo("key", "ctrl+e")
+            session.choose("Export Image", slow, "exporting a vast image")
+            session.alone("after asking to export a vast image")
+            said = exporting(win, "exporting a vast image")
+            xdo("key", "plus")
+            session.titled(None, 120, "zooming while a vast image is exported")
+            xdo("key", "ctrl+e")
+            session.quiet("Ctrl+E while an image is exported")
+            assert not os.path.exists(slow), "the image was exported before the window could be seen to work"
+            assert said, "the Export button did not say that an image was being exported"
+            deadline = time.monotonic() + 60
+            while not os.path.exists(slow):
+                assert time.monotonic() < deadline, "a vast image was not exported"
+                time.sleep(0.05)
+            assert GdkPixbuf.Pixbuf.get_file_info(slow)[1:] == vast, GdkPixbuf.Pixbuf.get_file_info(slow)[1:]
+            win.wait_for(True, "the Export button after a vast image", lambda rows: button(rows) == idle, palette=True)
+
+            # Closing the window while an image is on its way to a file asks first, since
+            # that would stop it. Escape keeps the window, and the image goes on being
+            # exported.
+            xdo("key", "ctrl+e")
+            session.choose("Export Image", "last", "exporting before closing")
+            session.alone("after asking to export before closing")
+            cursor.ask_to_close(session.wid)
+            session.answer("Escape", "closing while an image is exported")
+            session.alone("after declining to close while an image is exported")
+            assert session.viewer.poll() is None, "the viewer closed all the same"
+            assert exporting(win, "after declining to close"), "the export did not go on after declining to close"
+            # Asked again and given no answer, the window closes once the image is
+            # exported, when there is nothing left to ask about.
+            cursor.ask_to_close(session.wid)
+            session.box("", "closing while an image is exported again")
+            assert not os.path.exists(last), "the image was exported before closing could be asked about"
+            assert session.viewer.wait(timeout=60) == 0, "the viewer did not close once the image was exported"
+            assert GdkPixbuf.Pixbuf.get_file_info(last)[1:] == vast, "the image was not exported before the viewer went"
+        finally:
+            session.close()
+
+        # Stop and Close closes it there and then, and no file is written.
+        session = Session(tmp, image=huge)
+        try:
+            session.titled(None, 100, "on opening a vast image again")
+            before = sorted(os.listdir(out))
+            xdo("key", "ctrl+e")
+            session.choose("Export Image", os.path.join(out, "gone"), "exporting an image to stop")
+            session.alone("after asking to export an image to stop")
+            cursor.ask_to_close(session.wid)
+            session.answer("alt+s", "closing while an image is exported, to stop it")
+            assert session.viewer.wait(timeout=5) == 0, "the viewer did not close when told to stop exporting"
+            assert sorted(os.listdir(out)) == before, f"a stopped export left {sorted(os.listdir(out))}"
+        finally:
+            session.close()
+
+
 def main():
     viewer = subprocess.Popen([VIEWER, IMAGE])
     try:
@@ -3550,6 +3849,7 @@ def main():
         viewer.wait()
     graph_checks(cursor, source)
     mask_checks(cursor, source)
+    export_checks(cursor)
     print("ok")
 
 

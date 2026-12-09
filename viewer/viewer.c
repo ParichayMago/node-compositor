@@ -5,7 +5,7 @@
  * its input, and the canvas shows whatever is wired into a preview node. A blend node can
  * have a mask, painted on the canvas with a brush, that says where on the image it mixes
  * them. The graph that the nodes and wires make is saved to a file and opened from one
- * again. */
+ * again, and what it makes of the image is exported to a PNG file. */
 
 #include <gtk/gtk.h>
 #include <math.h>
@@ -85,6 +85,11 @@
 #define BRUSH_REACH 6   /* ...and how far above or below it the pointer can be to use it */
 #define GRAPH_VERSION 1 /* of the layout of a graph file */
 #define GRAPH_SUFFIX ".json" /* what the name of a graph file ends in, unless told otherwise */
+#define IMAGE_SUFFIX ".png" /* what the name of a file that an image is exported to ends in */
+#define EXPORT_BAR 24   /* how long the bar is that moves along the palette's button for that
+                         * while an image is exported... */
+#define EXPORT_SWEEP 900 /* ...how long it takes to cross the button, in milliseconds... */
+#define EXPORT_TICK 40  /* ...and how often it moves */
 #define BAND_PIXELS (1 << 18) /* the least of an image that is worth a thread to adjust */
 #define MAX_BANDS 16    /* the most threads that an image is shared out among */
 
@@ -125,20 +130,25 @@ static const char *const settings[SETTINGS] = { "Brightness", "Contrast", "Satur
 /* What a graph file calls them. */
 static const char *const setting_names[SETTINGS] = { "brightness", "contrast", "saturation" };
 
-/* What the palette's buttons do, from the top one down: three with the graph, and then
- * three with the mask of a blend node. */
+/* What the palette's buttons do, from the top one down: three with the graph, one with
+ * what it makes of the image, and then three with the mask of a blend node. */
 typedef enum {
     COMMAND_OPEN,
     COMMAND_SAVE,
     COMMAND_SAVE_AS,
+    COMMAND_EXPORT,
     COMMAND_PAINT,
     COMMAND_SHOW,
     COMMAND_REMOVE,
     COMMANDS
 } Command;
 
-static const char *const commands[COMMANDS] = { "Open\u2026", "Save", "Save As\u2026", "Paint",
-                                                "Show", "Remove" };
+static const char *const commands[COMMANDS] = { "Open\u2026", "Save", "Save As\u2026",
+                                                "Export\u2026", "Paint", "Show", "Remove" };
+
+/* What a file is asked for: to open a graph from, to save one to, or to export an image
+ * to. */
+typedef enum { CHOOSE_OPEN, CHOOSE_SAVE, CHOOSE_EXPORT } Choice;
 
 /* How far across the brush that paints a mask can be. That is on the canvas, at every
  * zoom, so that zooming in is the way to paint finer. */
@@ -169,6 +179,17 @@ typedef struct {
     Node *node;
     cairo_surface_t *mask; /* NULL for no mask */
 } Step;
+
+/* An image that is being exported. A thread of its own writes it to its file, so that
+ * the window goes on working meanwhile. */
+typedef struct {
+    GThread *thread;        /* NULL if there was none to be had */
+    char *path;             /* the file */
+    cairo_surface_t *image; /* what goes into it, which is that thread's alone */
+    GByteArray *png;        /* the PNG image that it is turned into, as far as that has got */
+    gint stopped;           /* set for the thread to give up, and write no file */
+    GError *error;          /* why it could not be written, once the thread has ended */
+} Export;
 
 /* How a node's outline or a wire is drawn: plainly, lit under the pointer, or picked. */
 typedef enum { LOOK_PLAIN, LOOK_LIT, LOOK_PICKED, LOOKS } Look;
@@ -284,6 +305,12 @@ typedef struct {
                                   * a change, or once it has a file a view other than that */
     char *folder;                /* the folder that a graph was last opened from or saved to,
                                   * in this run or one before it, or NULL if none ever was */
+    char *exported;              /* the file that an image was last exported to, in this
+                                  * run, or NULL if none has been */
+    Export *exporting;           /* the image that is being exported, or NULL... */
+    guint export_tick;           /* ...and the timer that keeps the palette's sign of it moving */
+    GtkWidget *leaving;          /* the box that asks whether to close the window although
+                                  * an image is being exported, while that is open */
     int command_hover;           /* the palette's button under the pointer, or -1... */
     int command_pressed;         /* ...and the one that was pressed and not yet let go, or -1 */
     gboolean brush_hover;        /* the pointer is on the palette's slider for the size of
@@ -2177,13 +2204,14 @@ static double command_y(int command)
 }
 
 /* Whether there is anything for one of the palette's commands to do. Save needs something
- * to save. Paint needs a blend node to be picked, for its mask to be painted, or one to
+ * to save, and Export no image to be on its way to a file already. Paint needs a blend node to be picked, for its mask to be painted, or one to
  * be painted already, which it then stops. Show needs a mask to be painted, that being
  * the one the canvas shows, and Remove needs the node to have a mask. */
 static gboolean command_able(Viewer *v, int command)
 {
     Node *node = mask_node(v);
     return command == COMMAND_SAVE     ? v->savable
+           : command == COMMAND_EXPORT ? !v->exporting
            : command == COMMAND_PAINT  ? node != NULL
            : command == COMMAND_SHOW   ? v->masking != NULL
            : command == COMMAND_REMOVE ? node && node->mask
@@ -2919,34 +2947,57 @@ static void report(Viewer *v, gboolean saving, const char *path, const GError *e
     answer(dialog);
 }
 
-/* Ask which file to open a graph from, or to save it to. The answer is the caller's to
- * free, and NULL for none. A name to save to that is given no ending gets a graph file's,
- * so that it shows among the graphs there are to open. A file of any name can be opened:
- * the ending only says which files to show first. */
-static char *choose_file(Viewer *v, gboolean saving)
+/* The name that an image is exported by until it has been by another: the graph's, with
+ * an image's ending in place of its own, or failing a graph file one that says so. It is
+ * the caller's to free. */
+static char *export_name(Viewer *v)
 {
+    char *name = v->graph_path ? g_filename_display_basename(v->graph_path) : g_strdup("untitled");
+    char *ending = strrchr(name, '.');
+    if (ending && ending != name)
+        *ending = '\0';
+    char *ended = g_strconcat(name, IMAGE_SUFFIX, NULL);
+    g_free(name);
+    return ended;
+}
+
+/* Ask which file to open a graph from, to save it to, or to export an image to. The
+ * answer is the caller's to free, and NULL for none. A name to save to that is given no
+ * ending gets a graph file's, so that it shows among the graphs there are to open, and one
+ * to export to gets a PNG image's unless it ends in that already, a PNG image being what
+ * the file will hold. A file of any name can be opened: the ending only says which files
+ * to show first. */
+static char *choose_file(Viewer *v, Choice choice)
+{
+    gboolean saving = choice != CHOOSE_OPEN, exporting = choice == CHOOSE_EXPORT;
+    const char *suffix = exporting ? IMAGE_SUFFIX : GRAPH_SUFFIX;
+    const char *kept = exporting ? v->exported : v->graph_path;
     GtkFileChooserNative *native = gtk_file_chooser_native_new(
-        saving ? "Save Graph" : "Open Graph", GTK_WINDOW(v->window),
+        exporting ? "Export Image" : saving ? "Save Graph" : "Open Graph", GTK_WINDOW(v->window),
         saving ? GTK_FILE_CHOOSER_ACTION_SAVE : GTK_FILE_CHOOSER_ACTION_OPEN,
-        saving ? "_Save" : "_Open", "_Cancel");
+        exporting ? "_Export" : saving ? "_Save" : "_Open", "_Cancel");
     GtkFileChooser *chooser = GTK_FILE_CHOOSER(native);
-    GtkFileFilter *graphs = gtk_file_filter_new(), *all = gtk_file_filter_new();
-    gtk_file_filter_set_name(graphs, "Graphs");
-    gtk_file_filter_add_pattern(graphs, "*" GRAPH_SUFFIX);
-    gtk_file_chooser_add_filter(chooser, graphs);
+    GtkFileFilter *wanted = gtk_file_filter_new(), *all = gtk_file_filter_new();
+    gtk_file_filter_set_name(wanted, exporting ? "PNG images" : "Graphs");
+    gtk_file_filter_add_pattern(wanted, exporting ? "*" IMAGE_SUFFIX : "*" GRAPH_SUFFIX);
+    gtk_file_chooser_add_filter(chooser, wanted);
     gtk_file_filter_set_name(all, "All files");
     gtk_file_filter_add_pattern(all, "*");
     gtk_file_chooser_add_filter(chooser, all);
     gtk_file_chooser_set_do_overwrite_confirmation(chooser, TRUE);
-    /* A graph is saved by the name it has, if it has one. One with none is saved, and one
-     * to open is looked for, where the last one was opened or saved, if that folder is
-     * still there. */
-    if (v->graph_path && saving)
-        gtk_file_chooser_set_filename(chooser, v->graph_path);
+    /* A graph is saved by the name it has, if it has one, and an image is exported by the
+     * name that the last one was. One with none is saved or exported, and a graph to open
+     * is looked for, where a graph was last opened or saved, if that folder is still
+     * there. */
+    if (kept && saving)
+        gtk_file_chooser_set_filename(chooser, kept);
     else if (v->folder && g_file_test(v->folder, G_FILE_TEST_IS_DIR))
         gtk_file_chooser_set_current_folder(chooser, v->folder);
-    if (!v->graph_path && saving)
-        gtk_file_chooser_set_current_name(chooser, "untitled" GRAPH_SUFFIX);
+    if (!kept && saving) {
+        char *untitled = exporting ? export_name(v) : g_strdup("untitled" GRAPH_SUFFIX);
+        gtk_file_chooser_set_current_name(chooser, untitled);
+        g_free(untitled);
+    }
 
     char *path = NULL;
     if (gtk_native_dialog_run(GTK_NATIVE_DIALOG(native)) == GTK_RESPONSE_ACCEPT)
@@ -2954,17 +3005,21 @@ static char *choose_file(Viewer *v, gboolean saving)
     g_object_unref(native);
 
     char *name = path ? g_path_get_basename(path) : NULL;
-    if (saving && name && !strchr(name, '.')) {
+    gsize length = name ? strlen(name) : 0, ending = strlen(suffix);
+    gboolean ended = exporting ? length >= ending &&
+                                     !g_ascii_strcasecmp(name + length - ending, suffix)
+                               : name && strchr(name, '.');
+    if (saving && name && !ended) {
         /* The chooser asked about replacing a file of the name it was given, and not of
          * this one. */
-        char *ended = g_strconcat(path, GRAPH_SUFFIX, NULL);
+        char *whole = g_strconcat(path, suffix, NULL);
         g_free(path);
-        path = ended;
+        path = whole;
         if (g_file_test(path, G_FILE_TEST_EXISTS)) {
             GtkWidget *dialog = gtk_message_dialog_new(
                 GTK_WINDOW(v->window), GTK_DIALOG_MODAL, GTK_MESSAGE_QUESTION, GTK_BUTTONS_NONE,
                 "A file named \u201c%s%s\u201d already exists. Do you want to replace it?", name,
-                GRAPH_SUFFIX);
+                suffix);
             gtk_dialog_add_buttons(GTK_DIALOG(dialog), "_Cancel", GTK_RESPONSE_CANCEL, "_Replace",
                                    GTK_RESPONSE_ACCEPT, NULL);
             if (answer(dialog) != GTK_RESPONSE_ACCEPT)
@@ -2979,7 +3034,8 @@ static char *choose_file(Viewer *v, gboolean saving)
  * another is wanted. FALSE if it is not saved, of which the user knows. */
 static gboolean save_graph(Viewer *v, gboolean elsewhere)
 {
-    char *path = elsewhere || !v->graph_path ? choose_file(v, TRUE) : g_strdup(v->graph_path);
+    char *path = elsewhere || !v->graph_path ? choose_file(v, CHOOSE_SAVE)
+                                             : g_strdup(v->graph_path);
     if (!path)
         return FALSE;
     char *text = graph_text(v, TRUE);
@@ -3034,12 +3090,145 @@ static void settle(Viewer *v)
     gtk_widget_queue_draw(v->area);
 }
 
+/* Take the next part of the PNG image that an image is exported as, unless it has been
+ * stopped, which ends it there. */
+static cairo_status_t write_export_png(void *closure, const unsigned char *data,
+                                       unsigned int length)
+{
+    Export *export = closure;
+    if (g_atomic_int_get(&export->stopped))
+        return CAIRO_STATUS_WRITE_ERROR;
+    g_byte_array_append(export->png, data, length);
+    return CAIRO_STATUS_SUCCESS;
+}
+
+/* Turn the image that is being exported into a PNG image, and write that to its file.
+ * Stopped before it has all of that image, it writes nothing. */
+static void write_export(Export *export)
+{
+    export->png = g_byte_array_new();
+    cairo_status_t status = cairo_surface_write_to_png_stream(export->image, write_export_png,
+                                                              export);
+    if (g_atomic_int_get(&export->stopped))
+        return;
+    if (status != CAIRO_STATUS_SUCCESS)
+        g_set_error_literal(&export->error, G_FILE_ERROR, G_FILE_ERROR_FAILED,
+                            cairo_status_to_string(status));
+    else /* The file is whole at every moment, as a graph's is. */
+        g_file_set_contents(export->path, (const char *)export->png->data, export->png->len,
+                            &export->error);
+}
+
+static void free_export(Export *export)
+{
+    g_clear_error(&export->error);
+    g_clear_pointer(&export->png, g_byte_array_unref);
+    cairo_surface_destroy(export->image);
+    g_free(export->path);
+    g_free(export);
+}
+
+/* The palette's button for exporting shows that an image is being exported, by a bar
+ * that this keeps moving. */
+static gboolean on_export_tick(gpointer data)
+{
+    Viewer *v = data;
+    gtk_widget_queue_draw_area(v->palette, ITEM_X, command_y(COMMAND_EXPORT), NODE_W, COMMAND_H);
+    return G_SOURCE_CONTINUE;
+}
+
+/* The image has been exported, or could not be, of which the user is told. Either way
+ * the palette's button for it is a button again. If the user is being asked whether to
+ * close the window all the same, there is nothing left to ask: it closes now that the
+ * image is exported, or stays to say that it could not be. */
+static gboolean export_done(gpointer data)
+{
+    Viewer *v = data;
+    if (!v->window)
+        return G_SOURCE_REMOVE; /* it is for the viewer to see to, on its way out */
+    Export *export = g_steal_pointer(&v->exporting);
+    if (export->thread)
+        g_thread_join(export->thread);
+    g_source_remove(v->export_tick);
+    v->export_tick = 0;
+    palette_changed(v);
+    if (v->leaving) {
+        gtk_dialog_response(GTK_DIALOG(v->leaving),
+                            export->error ? GTK_RESPONSE_CANCEL : GTK_RESPONSE_ACCEPT);
+        gtk_widget_hide(v->leaving);
+    }
+    if (export->error) {
+        settle(v);
+        report(v, TRUE, export->path, export->error);
+    } else {
+        g_free(v->exported);
+        v->exported = g_canonicalize_filename(export->path, NULL);
+    }
+    free_export(export);
+    return G_SOURCE_REMOVE;
+}
+
+/* What the thread that exports an image does: writes it, and has the window told once
+ * that is done. */
+static gpointer export_thread(gpointer data)
+{
+    Viewer *v = data;
+    write_export(v->exporting);
+    g_idle_add(export_done, v);
+    return NULL;
+}
+
+/* Export what the graph makes of the image to a PNG file that the user is asked for. The
+ * file holds all of it, a pixel for each of the image's, however much of the image the
+ * canvas has room for and at whatever zoom it shows it, and nothing of the nodes and
+ * wires that lie over it there. Nothing shows through the file: where the graph lets the
+ * canvas show through, the file has white behind it instead, for it to look the same on
+ * whatever it is put, and so is white all over if the graph makes nothing of the image.
+ *
+ * A large image takes a while to turn into a PNG image, which is left to a thread of its
+ * own. The file gets the image as the graph makes it now, whatever becomes of the graph
+ * in the meantime, and until it has it there is no exporting another. */
+static void export_image(Viewer *v)
+{
+    char *path = choose_file(v, CHOOSE_EXPORT);
+    if (!path)
+        return;
+    Export *export = g_new0(Export, 1);
+    export->path = path;
+    export->image = cairo_image_surface_create(CAIRO_FORMAT_RGB24, v->img_w, v->img_h);
+    cairo_t *cr = cairo_create(export->image);
+    cairo_set_source_rgb(cr, 1, 1, 1);
+    cairo_paint(cr);
+    if (v->shown) {
+        cairo_set_source_surface(cr, v->shown, 0, 0);
+        cairo_paint(cr);
+    }
+    cairo_status_t status = cairo_status(cr);
+    cairo_destroy(cr);
+
+    v->exporting = export;
+    v->export_tick = g_timeout_add(EXPORT_TICK, on_export_tick, v);
+    palette_changed(v);
+    if (status == CAIRO_STATUS_SUCCESS)
+        export->thread = g_thread_try_new("export", export_thread, v, NULL);
+    else
+        g_set_error_literal(&export->error, G_FILE_ERROR, G_FILE_ERROR_FAILED,
+                            cairo_status_to_string(status));
+    /* With no thread to leave it to, it is done here and now. */
+    if (!export->thread) {
+        if (!export->error)
+            write_export(export);
+        export_done(v);
+    }
+}
+
 /* Do what one of the palette's buttons is for, which a key does as well for all but the
  * last: open a graph from a file in place of this one, save this one to its file if there
- * is anything to save, or save it to another file; start painting the mask of the picked
- * blend node, or stop painting one; have the canvas show the mask that is painted in
- * place of the image, or the image again; or take away the mask of the node that is
- * painted or picked, which leaves it blending everywhere. */
+ * is anything to save, or save it to another file; export what it makes of the image to
+ * a PNG file; start painting the mask of the picked blend node, or stop painting one;
+ * have the canvas show the mask that is painted in place of the image, or the image
+ * again; or take away the mask of the node that is painted or picked, which leaves it
+ * blending everywhere. */
 static void run_command(Viewer *v, Command command)
 {
     Node *node = mask_node(v);
@@ -3069,8 +3258,10 @@ static void run_command(Viewer *v, Command command)
         save_graph(v, FALSE);
     } else if (command == COMMAND_SAVE_AS) {
         save_graph(v, TRUE);
+    } else if (command == COMMAND_EXPORT && !v->exporting) {
+        export_image(v);
     } else if (command == COMMAND_OPEN && may_discard(v, FALSE)) {
-        char *path = choose_file(v, FALSE);
+        char *path = choose_file(v, CHOOSE_OPEN);
         GError *error = NULL;
         if (path && !open_graph(v, path, &error)) {
             report(v, FALSE, path, error);
@@ -3080,22 +3271,64 @@ static void run_command(Viewer *v, Command command)
     }
 }
 
+/* Whether the window can close although an image is being exported, which stops that
+ * short of its file: none is, or the user says to stop it. If it is exported before the
+ * user has said, the window can close as well. */
+static gboolean may_stop_export(Viewer *v)
+{
+    if (!v->exporting)
+        return TRUE;
+    char *name = g_filename_display_basename(v->exporting->path);
+    GtkWidget *dialog = gtk_message_dialog_new(
+        GTK_WINDOW(v->window), GTK_DIALOG_MODAL, GTK_MESSAGE_WARNING, GTK_BUTTONS_NONE,
+        "Stop exporting \u201c%s\u201d and close?", name);
+    gtk_message_dialog_format_secondary_text(
+        GTK_MESSAGE_DIALOG(dialog),
+        "The image is still being exported. Closing now stops that, and the file is not "
+        "written.");
+    gtk_dialog_add_buttons(GTK_DIALOG(dialog), "_Stop and Close", GTK_RESPONSE_ACCEPT,
+                           "_Keep Exporting", GTK_RESPONSE_CANCEL, NULL);
+    gtk_dialog_set_default_response(GTK_DIALOG(dialog), GTK_RESPONSE_CANCEL);
+    g_free(name);
+    v->leaving = dialog;
+    int response = answer(dialog);
+    v->leaving = NULL;
+    return response == GTK_RESPONSE_ACCEPT;
+}
+
+/* The window closes once the user has been asked about anything that would be lost by
+ * it: changes to the graph that no file has, and then an image that is on its way to
+ * one. */
 static gboolean on_delete(GtkWidget *window, GdkEvent *e, Viewer *v)
 {
     settle(v);
-    return !may_discard(v, TRUE);
+    return !may_discard(v, TRUE) || !may_stop_export(v);
+}
+
+/* The window has gone, and the palette with it, so there is nowhere left to show that an
+ * image is being exported. If one is, the user has said to stop it. */
+static void on_destroy(GtkWidget *window, Viewer *v)
+{
+    if (v->export_tick)
+        g_source_remove(v->export_tick);
+    v->export_tick = 0;
+    v->window = NULL;
+    gtk_main_quit();
 }
 
 /* The button for one of the palette's commands: lit under the pointer, dark while it is
  * pressed, and faint while there is nothing for it to do. Paint is picked out for as long
- * as a mask is being painted, and Show for as long as the canvas shows that mask. */
+ * as a mask is being painted, and Show for as long as the canvas shows that mask. Export
+ * is for as long as an image is being exported, when it says so, over a bar that goes to
+ * and fro along it to show that it is still at it. */
 static void draw_command(Viewer *v, cairo_t *cr, GtkWidget *widget, int command)
 {
     gboolean able = command_able(v, command);
-    gboolean on = v->masking &&
-                  (command == COMMAND_PAINT || (command == COMMAND_SHOW && v->mask_view));
-    gboolean pressed = command == v->command_pressed && command == v->command_hover;
-    gboolean lit = pressed || (command == v->command_hover && v->command_pressed < 0);
+    gboolean busy = command == COMMAND_EXPORT && v->exporting;
+    gboolean on = busy || (v->masking && (command == COMMAND_PAINT ||
+                                          (command == COMMAND_SHOW && v->mask_view)));
+    gboolean pressed = !busy && command == v->command_pressed && command == v->command_hover;
+    gboolean lit = pressed || (!busy && command == v->command_hover && v->command_pressed < 0);
     double r = NODE_RADIUS, l = ITEM_X + 0.5, t = command_y(command) + 0.5;
     double w = NODE_W - 1, h = COMMAND_H - 1;
 
@@ -3111,7 +3344,8 @@ static void draw_command(Viewer *v, cairo_t *cr, GtkWidget *widget, int command)
     cairo_set_line_width(cr, 1);
     cairo_stroke(cr);
 
-    PangoLayout *label = gtk_widget_create_pango_layout(widget, commands[command]);
+    PangoLayout *label = gtk_widget_create_pango_layout(
+        widget, busy ? "Exporting\u2026" : commands[command]);
     int label_w, label_h;
     pango_layout_get_pixel_size(label, &label_w, &label_h);
     set_colour(cr, on ? COLOUR_PICKED : able ? 0xececec : 0x6b7079);
@@ -3119,6 +3353,14 @@ static void draw_command(Viewer *v, cairo_t *cr, GtkWidget *widget, int command)
                   command_y(command) + (COMMAND_H - label_h) / 2.0);
     pango_cairo_show_layout(cr, label);
     g_object_unref(label);
+    if (busy) {
+        /* Where the bar is goes by the time, there and back between the button's corners. */
+        double room = NODE_W - 2 * NODE_RADIUS - EXPORT_BAR;
+        double turn = fmod(g_get_monotonic_time() / 1000.0, 2 * EXPORT_SWEEP) / EXPORT_SWEEP;
+        cairo_rectangle(cr, ITEM_X + NODE_RADIUS + round(room * (turn < 1 ? turn : 2 - turn)),
+                        command_y(command) + COMMAND_H - 4, EXPORT_BAR, 2);
+        cairo_fill(cr);
+    }
 }
 
 static gboolean on_palette_draw(GtkWidget *palette, cairo_t *cr, Viewer *v)
@@ -3304,19 +3546,19 @@ static gboolean on_key_press(GtkWidget *window, GdkEventKey *e, Viewer *v)
 {
     double cx = v->view_w / 2.0, cy = v->view_h / 2.0;
     /* With Ctrl, O opens a graph and S saves this one, or with Shift as well saves it to
-     * another file. Z takes back the last change to a mask, a stroke of the brush or its
-     * removal, which is the stroke under way if there is one, and with Shift as well makes
-     * again the last change that was taken back, as Y does. A strength that was being
-     * typed is kept first. */
+     * another file, and E exports what it makes of the image. Z takes back the last change
+     * to a mask, a stroke of the brush or its removal, which is the stroke under way if
+     * there is one, and with Shift as well makes again the last change that was taken
+     * back, as Y does. A strength that was being typed is kept first. */
     guint held = e->state & gtk_accelerator_get_default_mod_mask();
     guint letter = gdk_keyval_to_lower(e->keyval);
     gboolean shift = (held & GDK_SHIFT_MASK) != 0;
     if ((held & ~GDK_SHIFT_MASK) == GDK_CONTROL_MASK &&
-        (letter == GDK_KEY_o || letter == GDK_KEY_s)) {
+        (letter == GDK_KEY_o || letter == GDK_KEY_s || letter == GDK_KEY_e)) {
         if (letter == GDK_KEY_s)
             run_command(v, shift ? COMMAND_SAVE_AS : COMMAND_SAVE);
         else if (!shift)
-            run_command(v, COMMAND_OPEN);
+            run_command(v, letter == GDK_KEY_o ? COMMAND_OPEN : COMMAND_EXPORT);
         return TRUE;
     }
     if ((held & ~GDK_SHIFT_MASK) == GDK_CONTROL_MASK &&
@@ -3521,7 +3763,7 @@ int main(int argc, char **argv)
     v.window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_default_size(GTK_WINDOW(v.window), PALETTE_W + CANVAS_W, CANVAS_H);
     g_signal_connect(v.window, "delete-event", G_CALLBACK(on_delete), &v);
-    g_signal_connect(v.window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
+    g_signal_connect(v.window, "destroy", G_CALLBACK(on_destroy), &v);
     g_signal_connect(v.window, "key-press-event", G_CALLBACK(on_key_press), &v);
 
     v.area = gtk_drawing_area_new();
@@ -3566,6 +3808,14 @@ int main(int argc, char **argv)
     gtk_widget_show_all(v.window);
     gtk_main();
 
+    /* An image that is still on its way to a file is stopped, as the user said it should
+     * be, unless it is so near that the file is being written. */
+    if (v.exporting) {
+        g_atomic_int_set(&v.exporting->stopped, TRUE);
+        if (v.exporting->thread)
+            g_thread_join(v.exporting->thread);
+        free_export(v.exporting);
+    }
     g_clear_object(&v.hand);
     g_clear_object(&v.fist);
     g_clear_object(&v.cross);
@@ -3583,6 +3833,7 @@ int main(int argc, char **argv)
     g_free(v.saved);
     g_free(v.saved_view);
     g_free(v.folder);
+    g_free(v.exported);
     g_free(v.name);
     return 0;
 }
