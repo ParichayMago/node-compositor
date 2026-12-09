@@ -1981,19 +1981,29 @@ def color_checks(win, cursor, nodes, source, opened):
     shows(adjusted(source, **now), "after dragging a Color node by its Reset")
 
     # A click on it puts all three sliders back to 0 at once, which leaves the image as it
-    # is and Reset with nothing more to do.
+    # is and Reset with nothing more to do. That goes for a slider that the arrow keys
+    # were nudging, which loses its ring.
+    click_slider("contrast")
+    nudge("Up", "contrast", 1)
     assert all(now.values()), now
     win.move(*reset())
     xdo("click", 1)
+    now.update(dict.fromkeys(SETTINGS, 0))
     for setting in SETTINGS:
         slid(setting, 0, f"the {setting} after Reset", lit=False)
     shows(source, "after Reset")
+    win.wait_for([], "after Reset", rings)
     cursor.expect("grab", "pointing at Reset with nothing to put back")
+    # The keys then nudge nothing, so what was put back stays put back.
+    for key in ("Right", "Up", "Left", "Left", "Down"):
+        xdo("key", key)
+    unmoved("an arrow key nudged a slider after Reset")
+    for setting in SETTINGS:
+        slid(setting, 0, f"the {setting} after Reset and the arrow keys", lit=False)
     xdo("click", 1)
     win.move(*rest)
     win.wait_for([color], "after clicking Reset twice", lambda rows: picked_shown(rows, COLOR_H))
     shows(source, "after clicking Reset twice")
-    now.update(dict.fromkeys(SETTINGS, 0))
     # The sliders go on from there.
     slide("contrast", 30)
     shows(adjusted(source, **now), "after sliding contrast after Reset")
