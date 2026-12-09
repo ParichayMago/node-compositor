@@ -2302,14 +2302,14 @@ def graph_checks(cursor, source):
             session.alone("after saving a graph")
             session.titled("first.json", 100, "after saving a graph")
             # The file is JSON that reads as the graph does: the view, by the point of the
-            # image at the centre of the canvas, then a line for each node from the bottom
+            # image at the canvas's top-left corner, then a line for each node from the bottom
             # one up, which are the ones that were pressed last. A node has its centre's
             # place on the image, and the ids of the nodes that are wired into it.
             image, blended = {"kind": "image", "x": -308}, {"mode": "multiply", "strength": 73}
             adjusted_by = {"brightness": 20, "contrast": -30, "saturation": 40}
             assert held(kept) == {
                 "version": 1,
-                "view": {"fit": False, "zoom": 1, "x": IMAGE_W // 2 - pan[0], "y": IMAGE_H // 2 - pan[1]},
+                "view": {"fit": False, "zoom": 1, "left": -left - pan[0], "top": -top - pan[1]},
                 "nodes": [
                     {"id": 1, **image, "y": -192},
                     {"id": 2, **image, "y": -92},
@@ -2324,7 +2324,7 @@ def graph_checks(cursor, source):
             assert lines == [
                 "{",
                 '  "version": 1,',
-                '  "view": { "fit": false, "zoom": 1, "x": 32, "y": 18 },',
+                '  "view": { "fit": false, "zoom": 1, "left": -448, "top": -302 },',
                 '  "nodes": [',
                 '    { "id": 1, "kind": "image", "x": -308, "y": -192 },',
                 '    { "id": 2, "kind": "image", "x": -308, "y": -92 },',
@@ -2584,9 +2584,14 @@ def graph_checks(cursor, source):
 
             # Nor need its name end as the viewer ends one, to be opened by name: that one
             # did not, and nor does this, which is typed into the box that asks for a file.
-            plain, spot = os.path.join(tmp, "hand.txt"), (left - 200 - 60, top + 100 - 20)
+            # Its view is as files used to have it, by the point of the image at the centre
+            # of the canvas, which here is 20 right of the image's own.
+            plain, spot = os.path.join(tmp, "hand.txt"), (left - 20 - 200 - 60, top + 100 - 20)
             with open(plain, "w", encoding="utf-8") as file:
-                file.write('{"version": 1, "nodes": [{"id": 1, "kind": "blend", "x": -200, "y": 100}]}')
+                file.write(
+                    '{"version": 1, "view": {"zoom": 1, "x": 92, "y": 48},'
+                    ' "nodes": [{"id": 1, "kind": "blend", "x": -200, "y": 100}]}'
+                )
             xdo("key", "ctrl+o")
             session.choose("Open Graph", plain, "opening a graph by another name")
             session.alone("after opening a graph by another name")
@@ -2601,6 +2606,84 @@ def graph_checks(cursor, source):
             assert held(plain)["nodes"] == [
                 {"id": 1, "kind": "blend", "x": -180, "y": 130, "mode": "normal", "strength": 50}
             ], held(plain)
+            view = {"fit": False, "zoom": 1, "left": 20 - left, "top": -top}
+            assert held(plain)["view"] == view, held(plain)
+        finally:
+            session.close()
+
+        # A graph comes back where it was from the canvas's top-left corner, at the zoom it
+        # had, even in a window of another size. One is saved here with the view moved,
+        # and another with the view fitted to the canvas, which a larger canvas would
+        # otherwise fit at a higher zoom, and so move the nodes apart.
+        still = (250, 500)  # a place with nothing near it, on a canvas of any of the sizes
+        sized, filled = os.path.join(tmp, "sized.json"), os.path.join(tmp, "filled.json")
+        session = Session(tmp)
+        try:
+            win = session.win
+            win.drag((ITEM_X + 30, IMAGE_Y + 12), (330, 212))
+            win.drag((ITEM_X + 30, PREVIEW_Y + 12), (630, 112))
+            win.drag(dot((300, 200), OUTPUT), dot((600, 100), 0, inputs=1))
+            win.drag(still, (still[0] - 70, still[1] + 25))
+            xdo("key", "Escape", "ctrl+s")
+            session.choose("Save Graph", sized, "saving a graph to open at another size")
+            session.alone("after saving a graph to open at another size")
+            win.move(*still)
+            session.titled("sized.json", 100, "after saving a graph to open at another size")
+            moved_view = win.settled()
+            assert nodes_shown(moved_view) == [(230, 225), (530, 125)], nodes_shown(moved_view)
+            xdo("key", "0")
+            session.titled("sized.json", 600, "after fitting a view to save")
+            win.drag((ITEM_X + 30, ITEM_Y + 12), (90, 52))
+            xdo("key", "Escape", "ctrl+shift+s")
+            session.choose("Save Graph", filled, "saving a fitted graph to open at another size")
+            session.alone("after saving a fitted graph to open at another size")
+            win.move(*still)
+            session.titled("filled.json", 600, "after saving a fitted graph to open at another size")
+            fitted_view = win.settled()
+            assert nodes_shown(fitted_view) == [(60, 40)], nodes_shown(fitted_view)
+            assert held(filled)["view"]["fit"] is True, held(filled)
+        finally:
+            session.close()
+        for wider, taller in ((160, 100), (-100, -80)):
+            session = Session(tmp)
+            try:
+                xdo("windowsize", "--sync", session.wid, PALETTE_W + 960 + wider, 640 + taller)
+                win = Window(session.wid)
+                assert (win.w, win.h) == (960 + wider, 640 + taller), (win.w, win.h)
+                left, top = (win.w - IMAGE_W) // 2, (win.h - IMAGE_H) // 2
+                win.wait_for_bounds((left, top, left + IMAGE_W, top + IMAGE_H), what="after sizing a window")
+                win.move(*still)
+
+                def as_before(before):
+                    """Check for wait_for: whether as much of the canvas as there was before, or
+                    as there is now if that is less, shows what it did then."""
+                    w, h = min(win.w, 960) * 3, min(win.h, 640)
+                    return lambda rows: [row[:w] for row in rows[:h]] == [row[:w] for row in before[:h]]
+
+                xdo("key", "ctrl+o")
+                session.choose("Open Graph", sized, "opening a graph at another size")
+                session.alone("after opening a graph at another size")
+                what = f"a graph in a canvas {wider} wider and {taller} taller"
+                win.wait_for(True, what, as_before(moved_view))
+                session.titled("sized.json", 100, "after opening a graph at another size")
+                # A fitted view would not fit a canvas that is smaller than the image is in it.
+                if wider > 0:
+                    xdo("key", "ctrl+o")
+                    session.choose("Open Graph", filled, "opening a fitted graph at another size")
+                    session.alone("after opening a fitted graph at another size")
+                    win.wait_for(True, "a fitted graph in a larger canvas", as_before(fitted_view))
+                    session.titled("filled.json", 600, "after opening a fitted graph at another size")
+            finally:
+                session.close()
+        # In a canvas of the size it was fitted to, that view is fitted still, and goes on
+        # following the size of the window.
+        session = Session(tmp, filled)
+        try:
+            session.win.move(*still)
+            session.win.wait_for(True, "a fitted graph at the same size", lambda rows: rows == fitted_view)
+            session.titled("filled.json", 600, "on opening a fitted graph")
+            xdo("windowsize", "--sync", session.wid, PALETTE_W + 960 + 160, 640 + 100)
+            session.titled("filled.json", 700, "after sizing the window of a fitted graph")
         finally:
             session.close()
 

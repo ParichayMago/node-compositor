@@ -144,6 +144,15 @@ typedef struct {
  * an output, sliding one of a node's sliders, or nothing more after picking a wire. */
 typedef enum { DRAG_NONE, DRAG_VIEW, DRAG_NODE, DRAG_WIRE, DRAG_SLIDER, DRAG_PICK } Drag;
 
+/* The view that a graph file holds. */
+typedef struct {
+    gboolean fit;          /* it was fitted to the canvas */
+    gboolean placed;       /* it has a zoom and a place, which are these... */
+    double zoom;
+    double x, y;           /* ...the image point at the canvas's top-left corner... */
+    gboolean centred;      /* ...or at its centre, which is what files used to give */
+} View;
+
 typedef struct {
     GtkWidget *window, *area, *palette;
     cairo_surface_t *image; /* the image that was opened, which image nodes put out */
@@ -203,7 +212,8 @@ typedef struct {
     double place_dx, place_dy;   /* from that node's top-left corner to the pointer */
     double place_x, place_y;     /* that corner, in canvas coordinates */
     gboolean droppable;          /* the pointer is over the canvas, where letting go leaves it */
-    double open_x, open_y;       /* the image point that the canvas opens with at its centre */
+    View opening;                /* the view that a graph file gave before the canvas had a
+                                  * size, for it to open with */
     char *graph_path;            /* the file that the graph was opened from or last saved to,
                                   * or NULL while it has none... */
     char *saved;                 /* ...what the graph was then, as a file holds it... */
@@ -988,16 +998,27 @@ static void fit(Viewer *v)
     centre(v, fit_zoom(v));
 }
 
-/* Show the image at some zoom, or as near to it as the zoom goes, with one of its points
- * at the centre of the canvas. */
-static void show_at(Viewer *v, double zoom, double x, double y)
+/* Show the view that a graph file holds. The image goes where it was from the canvas's
+ * top-left corner, at the zoom it had, so that a canvas of another size than the one it
+ * was saved from shows the graph where it was. For the same reason a view that was fitted
+ * is fitted to this canvas, and follows its size from now on, only if that is the view it
+ * already is; one with no place given has to be. */
+static void apply_view(Viewer *v, const View *view)
 {
-    v->zoom = clamp_zoom(v, zoom);
-    double s = view_scale(v);
-    v->ox = v->view_w / 2.0 - x * s;
-    v->oy = v->view_h / 2.0 - y * s;
-    v->fitted = FALSE;
-    view_changed(v);
+    int sf = gtk_widget_get_scale_factor(v->area);
+    if (view->placed) {
+        v->zoom = clamp_zoom(v, view->zoom);
+        double s = view_scale(v);
+        v->ox = view->centred ? v->view_w / 2.0 - view->x * s : -view->x * s;
+        v->oy = view->centred ? v->view_h / 2.0 - view->y * s : -view->y * s;
+        v->fitted = FALSE;
+        view_changed(v);
+    }
+    double zoom = fit_zoom(v), s = zoom / sf;
+    if (view->fit && (!view->placed || (fabs(zoom - v->zoom) < 1e-9 &&
+                                        fabs((v->view_w - v->img_w * s) / 2 - v->ox) < 1e-6 &&
+                                        fabs((v->view_h - v->img_h * s) / 2 - v->oy) < 1e-6)))
+        fit(v);
 }
 
 /* Change the zoom while keeping the image point at widget position (x, y) in place. */
@@ -1553,12 +1574,12 @@ static void on_size_allocate(GtkWidget *area, GtkAllocation *alloc, Viewer *v)
     int old_w = v->view_w, old_h = v->view_h;
     v->view_w = alloc->width;
     v->view_h = alloc->height;
-    if (v->fitted) {
+    if (old_w == 0 && (v->opening.placed || v->opening.fit)) {
+        apply_view(v, &v->opening); /* opening view: what a graph opened with the image had */
+    } else if (v->fitted) {
         fit(v);
     } else if (old_w == 0) {
-        /* The opening view: actual size about the image's centre, or what a graph that
-         * was opened along with the image had. */
-        show_at(v, v->zoom, v->open_x, v->open_y);
+        centre(v, 1); /* opening view: actual size */
     } else {
         /* Keep whatever is at the centre of the window at the centre. */
         v->ox += (v->view_w - old_w) / 2.0;
@@ -1858,21 +1879,21 @@ static const char *input_name(Kind kind, int port)
     return kinds[kind].inputs > 1 ? names[port] : "input";
 }
 
-/* The point of the image that is at the centre of the canvas. */
-static void view_centre(Viewer *v, double *x, double *y)
+/* The point of the image that is at the canvas's top-left corner. */
+static void view_corner(Viewer *v, double *x, double *y)
 {
     double s = view_scale(v);
-    *x = (v->view_w / 2.0 - v->ox) / s;
-    *y = (v->view_h / 2.0 - v->oy) / s;
+    *x = -v->ox / s;
+    *y = -v->oy / s;
 }
 
 /* The view in a few words, for the caller to free, which are the same for views that show
  * the same: fitted, whatever zoom that takes, or else its zoom and the point of the image
- * at the centre of the canvas, each to the nearest millionth. */
+ * at the canvas's top-left corner, each to the nearest millionth. */
 static char *view_text(Viewer *v)
 {
     double x, y;
-    view_centre(v, &x, &y);
+    view_corner(v, &x, &y);
     if (v->fitted)
         return g_strdup("fit");
     return g_strdup_printf("%" G_GINT64_FORMAT " %" G_GINT64_FORMAT " %" G_GINT64_FORMAT,
@@ -1903,21 +1924,22 @@ static void put_number(GString *text, double number)
  * reading: a line for each node, from the bottom one up. A node has an id, which is its
  * number counting from 1, its kind, where its centre is on the image and what it is set
  * to, and names the node that is wired into each of its inputs by that node's id. The view
- * goes in as well if it is asked for: nodes keep their size at every zoom, so it takes the
- * same view to show them laid out as they were. */
+ * goes in as well if it is asked for, by its zoom and the image point at the canvas's
+ * top-left corner: nodes keep their size at every zoom, so it takes the same view to show
+ * them laid out as they were. */
 static char *graph_text(Viewer *v, gboolean with_view)
 {
     GString *text = g_string_new(NULL);
     g_string_append_printf(text, "{\n  \"version\": %d,\n", GRAPH_VERSION);
     if (with_view) {
         double x, y;
-        view_centre(v, &x, &y);
+        view_corner(v, &x, &y);
         g_string_append_printf(text, "  \"view\": { \"fit\": %s, \"zoom\": ",
                                v->fitted ? "true" : "false");
         put_number(text, v->zoom);
-        g_string_append(text, ", \"x\": ");
+        g_string_append(text, ", \"left\": ");
         put_number(text, x);
-        g_string_append(text, ", \"y\": ");
+        g_string_append(text, ", \"top\": ");
         put_number(text, y);
         g_string_append(text, " },\n");
     }
@@ -2332,27 +2354,32 @@ static GPtrArray *read_graph(const Json *file, GError **error)
 }
 
 /* Show the view that a graph file holds, if it holds one: now, or when the canvas opens
- * if it has yet to. */
+ * if it has yet to. Its place is the image point at the canvas's top-left corner, or in
+ * a file from before that, the one at its centre. */
 static void read_view(Viewer *v, const Json *file)
 {
-    const Json *view = json_member(file, "view"), *fitted = json_member(view, "fit");
-    const Json *zoom = json_member(view, "zoom");
-    const Json *x = json_member(view, "x"), *y = json_member(view, "y");
-    gboolean held = zoom && x && y && zoom->type == JSON_NUMBER && x->type == JSON_NUMBER &&
-                    y->type == JSON_NUMBER && isfinite(zoom->number) && zoom->number > 0 &&
-                    isfinite(x->number) && isfinite(y->number);
-    if (fitted && fitted->type == JSON_BOOLEAN && fitted->number) {
-        v->fitted = TRUE;
-        if (v->view_w)
-            fit(v);
-    } else if (held && v->view_w) {
-        show_at(v, zoom->number, x->number, y->number);
-    } else if (held) {
-        v->fitted = FALSE;
-        v->zoom = zoom->number;
-        v->open_x = x->number;
-        v->open_y = y->number;
+    const Json *given = json_member(file, "view"), *fit = json_member(given, "fit");
+    const Json *zoom = json_member(given, "zoom");
+    const Json *x = json_member(given, "left"), *y = json_member(given, "top");
+    View view = { .fit = fit && fit->type == JSON_BOOLEAN && fit->number, .centred = !x && !y };
+    if (view.centred) {
+        x = json_member(given, "x");
+        y = json_member(given, "y");
     }
+    view.placed = zoom && x && y && zoom->type == JSON_NUMBER && x->type == JSON_NUMBER &&
+                  y->type == JSON_NUMBER && isfinite(zoom->number) && zoom->number > 0 &&
+                  isfinite(x->number) && isfinite(y->number);
+    if (view.placed) {
+        view.zoom = zoom->number;
+        view.x = x->number;
+        view.y = y->number;
+    }
+    if (!view.placed && !view.fit)
+        return;
+    if (v->view_w)
+        apply_view(v, &view);
+    else
+        v->opening = view;
 }
 
 /* Put the graph that a file holds on the canvas in place of the one that is there, with
@@ -2860,8 +2887,6 @@ int main(int argc, char **argv)
     v.menu_row = -1;
     v.item_hover = -1;
     v.command_hover = v.command_pressed = -1;
-    v.open_x = v.img_w / 2.0;
-    v.open_y = v.img_h / 2.0;
     cairo_surface_t *nowhere = cairo_image_surface_create(CAIRO_FORMAT_A8, 1, 1);
     v.probe = cairo_create(nowhere);
     cairo_surface_destroy(nowhere);
