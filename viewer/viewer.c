@@ -2,8 +2,10 @@
  * nodes that are dragged onto the canvas, where dragging a node moves it and dragging from
  * its output dot to another node's input dot wires the two together. An image node puts
  * out the image, a blend node mixes its two inputs, a colour node adjusts the colours of
- * its input, and the canvas shows whatever is wired into a preview node. The graph that
- * the nodes and wires make is saved to a file and opened from one again. */
+ * its input, and the canvas shows whatever is wired into a preview node. A blend node can
+ * have a mask, painted on the canvas with a brush, that says where on the image it mixes
+ * them. The graph that the nodes and wires make is saved to a file and opened from one
+ * again. */
 
 #include <gtk/gtk.h>
 #include <math.h>
@@ -70,6 +72,17 @@
 #define COMMAND_Y 52    /* and the first of the buttons for its commands, which are as wide */
 #define COMMAND_H 24    /* as a node, this high... */
 #define COMMAND_GAP 6   /* ...and this far apart */
+#define MASK_Y 38       /* how much further down the buttons for a mask are, which have a
+                         * heading of their own */
+#define MASK_TITLE_Y 24 /* how far above the first of them that heading is */
+#define STEPS_ROOM (128 << 20) /* how much room the masks that Ctrl+Z can put back may take
+                                * up between them, which is how many of them are kept... */
+#define STEPS_MIN 4     /* ...though never fewer than this, however large they are... */
+#define STEPS_MAX 32    /* ...or more than this, however small */
+#define BRUSH 8         /* which of its sizes the brush that paints a mask starts out with */
+#define BRUSH_Y 22      /* how far below the last of those buttons the track of the slider
+                         * for that size is... */
+#define BRUSH_REACH 6   /* ...and how far above or below it the pointer can be to use it */
 #define GRAPH_VERSION 1 /* of the layout of a graph file */
 #define GRAPH_SUFFIX ".json" /* what the name of a graph file ends in, unless told otherwise */
 #define BAND_PIXELS (1 << 18) /* the least of an image that is worth a thread to adjust */
@@ -112,10 +125,24 @@ static const char *const settings[SETTINGS] = { "Brightness", "Contrast", "Satur
 /* What a graph file calls them. */
 static const char *const setting_names[SETTINGS] = { "brightness", "contrast", "saturation" };
 
-/* What the palette's buttons do with the graph, from the top one down. */
-typedef enum { COMMAND_OPEN, COMMAND_SAVE, COMMAND_SAVE_AS, COMMANDS } Command;
+/* What the palette's buttons do, from the top one down: three with the graph, and then
+ * three with the mask of a blend node. */
+typedef enum {
+    COMMAND_OPEN,
+    COMMAND_SAVE,
+    COMMAND_SAVE_AS,
+    COMMAND_PAINT,
+    COMMAND_SHOW,
+    COMMAND_REMOVE,
+    COMMANDS
+} Command;
 
-static const char *const commands[COMMANDS] = { "Open\u2026", "Save", "Save As\u2026" };
+static const char *const commands[COMMANDS] = { "Open\u2026", "Save", "Save As\u2026", "Paint",
+                                                "Show", "Remove" };
+
+/* How far across the brush that paints a mask can be. That is on the canvas, at every
+ * zoom, so that zooming in is the way to paint finer. */
+static const int brushes[] = { 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256 };
 
 typedef struct Node Node;
 struct Node {
@@ -125,11 +152,23 @@ struct Node {
     Mode mode;             /* of a blend node */
     int strength;          /* of a blend node: how much of that it mixes in, in percent */
     int setting[SETTINGS]; /* of a colour node: how far up or down it takes each, 0 for neither */
+    cairo_surface_t *mask; /* of a blend node: how much of its strength each pixel of the
+                            * image gets, from none to all of it, or NULL for all of it
+                            * everywhere... */
+    char *mask_text;       /* ...and that as a graph file holds it, if it is worked out */
     cairo_surface_t *out;  /* what the node puts out, if that is worked out. It is kept for as
                             * long as it holds good and the canvas shows something made from it,
                             * so that a change further on has only what follows to work out. */
     gboolean worked_out;
 };
+
+/* A change to a node's mask that can be taken back: the mask as it was before a stroke
+ * of the brush or before it was removed, or once the change has been taken back, as it
+ * was after. */
+typedef struct {
+    Node *node;
+    cairo_surface_t *mask; /* NULL for no mask */
+} Step;
 
 /* How a node's outline or a wire is drawn: plainly, lit under the pointer, or picked. */
 typedef enum { LOOK_PLAIN, LOOK_LIT, LOOK_PICKED, LOOKS } Look;
@@ -141,8 +180,17 @@ typedef struct {
 } Wire;
 
 /* What a held button is doing: moving the view, moving a node, pulling a new wire out of
- * an output, sliding one of a node's sliders, or nothing more after picking a wire. */
-typedef enum { DRAG_NONE, DRAG_VIEW, DRAG_NODE, DRAG_WIRE, DRAG_SLIDER, DRAG_PICK } Drag;
+ * an output, sliding one of a node's sliders, nothing more after picking a wire, or
+ * painting a node's mask. */
+typedef enum {
+    DRAG_NONE,
+    DRAG_VIEW,
+    DRAG_NODE,
+    DRAG_WIRE,
+    DRAG_SLIDER,
+    DRAG_PICK,
+    DRAG_PAINT
+} Drag;
 
 /* The view that a graph file holds. */
 typedef struct {
@@ -169,8 +217,9 @@ typedef struct {
     GdkCursor *cursor;     /* ...and which of them is showing */
     guint drag_button;     /* 0 when not dragging */
     Drag drag;             /* what the drag is moving */
-    Node *drag_node;       /* the node being moved, the one a wire is being pulled out of, or
-                            * the one with the slider that is being slid... */
+    Node *drag_node;       /* the node being moved, the one a wire is being pulled out of, the
+                            * one whose mask is being painted, or the one with the slider
+                            * that is being slid... */
     int drag_slider;       /* ...and which of its sliders that is, from the top */
     double ptr_x, ptr_y;   /* where the pointer was last seen */
     gboolean ptr_inside;   /* the pointer is over the canvas */
@@ -204,6 +253,17 @@ typedef struct {
     Node *keyed;           /* the picked node if it was by one of its sliders that it was picked,
                             * which the arrow keys then nudge, or NULL... */
     int keyed_slider;      /* ...and which of its sliders that is, from the top */
+    Node *masking;         /* the blend node whose mask the left button paints on the canvas,
+                            * or NULL while it moves the view there instead... */
+    int brush;             /* ...which of its sizes the brush has... */
+    gboolean erasing;      /* ...whether the stroke under way takes away from the mask... */
+    double brush_x, brush_y; /* ...and the image point that it has reached */
+    GPtrArray *steps;      /* the Steps that Ctrl+Z takes back, the last of them first: the
+                            * newest changes to masks, a stroke under way among them... */
+    GPtrArray *redone;     /* ...and those it has taken back, for Ctrl+Shift+Z to make again */
+    gboolean mask_view;    /* the canvas shows the mask that is being painted, in black
+                            * and white, in place of the image */
+    int mask_shown;        /* what the palette's buttons for a mask last had to go by */
     cairo_t *probe;        /* for finding the wire under the pointer; nothing is drawn with it */
     GdkCursor *palette_cursor;   /* which cursor the palette is showing */
     int item_hover;              /* the kind of the palette's node under the pointer, or -1 */
@@ -226,9 +286,14 @@ typedef struct {
                                   * in this run or one before it, or NULL if none ever was */
     int command_hover;           /* the palette's button under the pointer, or -1... */
     int command_pressed;         /* ...and the one that was pressed and not yet let go, or -1 */
+    gboolean brush_hover;        /* the pointer is on the palette's slider for the size of
+                                  * the brush... */
+    gboolean brush_sliding;      /* ...which is being slid... */
+    int brush_from;              /* ...from this size */
 } Viewer;
 
 static void graph_changed(Viewer *v);
+static void palette_changed(Viewer *v);
 
 /* Widget units per image pixel. Widget units are larger than device pixels on HiDPI screens. */
 static double view_scale(Viewer *v)
@@ -537,10 +602,60 @@ static Wire wire_at(Viewer *v, double x, double y)
     return found;
 }
 
+/* The blend node that the palette's buttons for a mask act on: the one being painted, or
+ * failing that the picked node if it is one. NULL if there is neither. */
+static Node *mask_node(Viewer *v)
+{
+    if (v->masking)
+        return v->masking;
+    return v->picked_node && v->picked_node->kind == KIND_BLEND ? v->picked_node : NULL;
+}
+
+/* Show in the palette's buttons for a mask whatever has changed for them: whether there
+ * is a node for them to act on, whether it has a mask, whether that is being painted, and
+ * whether the canvas shows it then. */
+static void update_mask_commands(Viewer *v)
+{
+    Node *node = mask_node(v);
+    int shown = (node ? 1 : 0) | (node && node->mask ? 2 : 0) | (v->masking ? 4 : 0) |
+                (v->mask_view ? 8 : 0);
+    if (shown != v->mask_shown) {
+        v->mask_shown = shown;
+        palette_changed(v);
+    }
+}
+
+/* Put the brush down, which leaves no mask being painted. The canvas shows the image
+ * again if it was showing that mask instead. */
+static void stop_masking(Viewer *v)
+{
+    v->masking = NULL;
+    v->mask_view = FALSE;
+}
+
+/* Give the brush one of its sizes, or the nearest there is to it. */
+static void set_brush(Viewer *v, int brush)
+{
+    brush = CLAMP(brush, 0, (int)G_N_ELEMENTS(brushes) - 1);
+    if (brush != v->brush) {
+        v->brush = brush;
+        palette_changed(v);
+        gtk_widget_queue_draw(v->area);
+    }
+}
+
+/* How far across the brush is on the canvas: the size it has, or an image pixel if that
+ * is more, which is the least that a mask can tell apart. */
+static double brush_across(Viewer *v)
+{
+    return MAX(brushes[v->brush], view_scale(v));
+}
+
 /* An open hand on the canvas, closing into a fist during a drag, a cross on an output dot
  * and while a wire is pulled out of one, arrows to either side on a slider and while it is
  * slid, a text cursor on a strength that a click would start typing, and a pointing hand
- * on a wire, on the button that opens a menu, on a mode in the menu and on a reset. */
+ * on a wire, on the button that opens a menu, on a mode in the menu and on a reset. While
+ * a mask is painted, a cross in the middle of the brush wherever a press would paint. */
 static void update_cursor(Viewer *v)
 {
     GdkWindow *win = gtk_widget_get_window(v->area);
@@ -554,6 +669,8 @@ static void update_cursor(Viewer *v)
     else if (v->drag == DRAG_PICK || v->hot.node || v->menu_row >= 0 ||
              (!v->drag_button && v->lit && (v->lit_port == MENU || v->lit_port == RESET)))
         cursor = v->point;
+    else if (v->drag == DRAG_PAINT || (v->masking && !v->drag_button && !v->lit))
+        cursor = v->cross;
     if (win && cursor != v->cursor) {
         gdk_window_set_cursor(win, cursor);
         v->cursor = cursor;
@@ -566,7 +683,8 @@ static void update_cursor(Viewer *v)
  * settings back with, or a wire it would pick. A node stays
  * lit while it moves and a slider while it slides, and while a wire is pulled the input
  * dot it would go into is lit instead. Over the open menu it is the mode there that is
- * lit, and nothing underneath. */
+ * lit, and nothing underneath. No wire is lit while a mask is painted, when a press on
+ * one would paint. */
 static void update_lit(Viewer *v)
 {
     Node *lit = NULL;
@@ -587,7 +705,7 @@ static void update_lit(Viewer *v)
         lit = node_at(v, v->ptr_x, v->ptr_y, &port);
         if (port >= 0 && port != OUTPUT)
             port = BODY; /* a drag from an input dot moves the node */
-        if (!lit)
+        if (!lit && !v->masking)
             hot = wire_at(v, v->ptr_x, v->ptr_y);
     }
     if (!lit)
@@ -600,14 +718,19 @@ static void update_lit(Viewer *v)
         gtk_widget_queue_draw(v->area);
     }
     update_cursor(v);
+    update_mask_commands(v);
 }
 
 /* A new image that is so many percent of the way from one image to what a mode makes of
  * it and another of the same size: that other image, the two multiplied, or the two
- * screened. Either may be NULL, which stands for nothing at all, and so may the result. */
-static cairo_surface_t *mix(cairo_surface_t *a, cairo_surface_t *b, Mode mode, int percent)
+ * screened. Either may be NULL, which stands for nothing at all, and so may the result.
+ *
+ * A mask, if there is one, is as large as they are and gives each pixel its share of that
+ * percentage: from all of it down to none, which leaves the first image there as it is. */
+static cairo_surface_t *mix(cairo_surface_t *a, cairo_surface_t *b, Mode mode, int percent,
+                            cairo_surface_t *mask)
 {
-    if (percent == 0 || (percent == 100 && mode == MODE_NORMAL) || (!a && !b)) {
+    if (percent == 0 || (percent == 100 && mode == MODE_NORMAL && !mask) || (!a && !b)) {
         cairo_surface_t *one = percent == 0 ? a : b;
         return one ? cairo_surface_reference(one) : NULL;
     }
@@ -620,20 +743,30 @@ static cairo_surface_t *mix(cairo_surface_t *a, cairo_surface_t *b, Mode mode, i
     }
     int stride = cairo_image_surface_get_stride(out);
     guchar *nothing = g_malloc0(stride);
+    if (mask)
+        cairo_surface_flush(mask);
     for (int y = 0; y < h; y++) {
         const guchar *from = a ? cairo_image_surface_get_data(a) + y * stride : nothing;
         const guchar *to = b ? cairo_image_surface_get_data(b) + y * stride : nothing;
+        const guchar *cover = mask ? cairo_image_surface_get_data(mask) +
+                                         y * cairo_image_surface_get_stride(mask)
+                                   : NULL;
         guchar *row = cairo_image_surface_get_data(out) + y * stride;
-        /* Colours are stored multiplied by their alpha, so each byte mixes like the rest.
-         * Nothing is all zeros: multiplied with an image it leaves nothing, and screened
-         * with one it leaves the image. */
-        for (int i = 0; i < w * 4; i++) {
-            int mixed = to[i], product = (from[i] * to[i] + 127) / 255;
-            if (mode == MODE_MULTIPLY)
-                mixed = product;
-            else if (mode == MODE_SCREEN)
-                mixed = from[i] + to[i] - product;
-            row[i] = (from[i] * (100 - percent) + mixed * percent + 50) / 100;
+        for (int x = 0; x < w; x++) {
+            /* How much of what the mode makes this pixel is, in 25500ths: the percentage
+             * in 255ths, as many of them as the mask gives it. */
+            int share = percent * (cover ? cover[x] : 255);
+            /* Colours are stored multiplied by their alpha, so each byte mixes like the
+             * rest. Nothing is all zeros: multiplied with an image it leaves nothing, and
+             * screened with one it leaves the image. */
+            for (int i = x * 4; i < x * 4 + 4; i++) {
+                int mixed = to[i], product = (from[i] * to[i] + 127) / 255;
+                if (mode == MODE_MULTIPLY)
+                    mixed = product;
+                else if (mode == MODE_SCREEN)
+                    mixed = from[i] + to[i] - product;
+                row[i] = (from[i] * (25500 - share) + mixed * share + 12750) / 25500;
+            }
         }
     }
     g_free(nothing);
@@ -787,7 +920,7 @@ static cairo_surface_t *output_of(Viewer *v, Node *node)
             node->out = cairo_surface_reference(v->image);
         else if (node->kind == KIND_BLEND)
             node->out = mix(output_of(v, node->in[0]), output_of(v, node->in[1]), node->mode,
-                            node->strength);
+                            node->strength, node->mask);
         else if (node->kind == KIND_COLOUR)
             node->out = adjust(output_of(v, node->in[0]), node->setting);
     }
@@ -846,6 +979,146 @@ static void node_changed(Viewer *v, Node *node)
 {
     outdate(v, node);
     update_shown(v);
+    graph_changed(v);
+}
+
+/* A new mask for an image of some size, which gives it all of a blend everywhere or else
+ * none of it anywhere, or NULL if there is no room for one. */
+static cairo_surface_t *new_mask(int w, int h, gboolean all)
+{
+    cairo_surface_t *mask = cairo_image_surface_create(CAIRO_FORMAT_A8, w, h);
+    if (cairo_surface_status(mask) != CAIRO_STATUS_SUCCESS) {
+        cairo_surface_destroy(mask);
+        return NULL;
+    }
+    if (all) {
+        cairo_t *cr = cairo_create(mask);
+        cairo_paint(cr);
+        cairo_destroy(cr);
+    }
+    return mask;
+}
+
+/* Give a blend node a mask in place of any that it has, or NULL for none. */
+static void set_mask(Node *node, cairo_surface_t *mask)
+{
+    g_clear_pointer(&node->mask, cairo_surface_destroy);
+    g_clear_pointer(&node->mask_text, g_free);
+    node->mask = mask;
+}
+
+static void free_step(gpointer data)
+{
+    Step *step = data;
+    g_clear_pointer(&step->mask, cairo_surface_destroy);
+    g_free(step);
+}
+
+/* Keep a node's mask as it is, which may be not at all, among those that can be put
+ * back, the oldest of which goes if there is no more room. The mask is the caller's to
+ * give away. */
+static void keep_step(Viewer *v, GPtrArray *steps, Node *node, cairo_surface_t *mask)
+{
+    Step *step = g_new0(Step, 1);
+    gint64 room = STEPS_ROOM / ((gint64)v->img_w * v->img_h);
+    step->node = node;
+    step->mask = mask;
+    g_ptr_array_add(steps, step);
+    while (steps->len > CLAMP(room, STEPS_MIN, STEPS_MAX))
+        g_ptr_array_remove_index(steps, 0);
+}
+
+/* Forget the changes to a node's mask that could be taken back or made again, or those
+ * to every node's if none is named. */
+static void forget_steps(Viewer *v, Node *node)
+{
+    for (int redo = 0; redo < 2; redo++) {
+        GPtrArray *steps = redo ? v->redone : v->steps;
+        for (guint i = steps->len; i-- > 0;)
+            if (!node || ((Step *)g_ptr_array_index(steps, i))->node == node)
+                g_ptr_array_remove_index(steps, i);
+    }
+}
+
+/* Take back the last change to a mask that there is among some, by putting the node's
+ * mask back as it was kept, and keep the mask that this takes the place of among some
+ * others, so that the change can be made again from there. With the two the other way
+ * round, that is what it does. FALSE if there is no change to take back. */
+static gboolean take_back(Viewer *v, GPtrArray *from, GPtrArray *to)
+{
+    if (!from->len)
+        return FALSE;
+    Step *step = g_ptr_array_steal_index(from, from->len - 1);
+    Node *node = step->node;
+    cairo_surface_t *mask = g_steal_pointer(&step->mask);
+    g_free(step);
+    keep_step(v, to, node, g_steal_pointer(&node->mask));
+    set_mask(node, mask);
+    node_changed(v, node);
+    update_mask_commands(v);
+    return TRUE;
+}
+
+/* Bring the brush to the pointer, painting the mask all the way there from where the
+ * stroke had got to, or just where it is if the stroke begins here. The brush is round,
+ * and adds the blend to what is under it or else takes it away. */
+static void paint_to(Viewer *v, gboolean begins)
+{
+    Node *node = v->drag_node;
+    double s = view_scale(v);
+    double x = (v->ptr_x - drawn_origin(v, v->ox)) / s;
+    double y = (v->ptr_y - drawn_origin(v, v->oy)) / s;
+    if (begins) {
+        v->brush_x = x;
+        v->brush_y = y;
+    } else if (x == v->brush_x && y == v->brush_y) {
+        return; /* going over the same spot again would only harden the brush's edge */
+    }
+    cairo_t *cr = cairo_create(node->mask);
+    cairo_set_operator(cr, v->erasing ? CAIRO_OPERATOR_DEST_OUT : CAIRO_OPERATOR_OVER);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+    cairo_set_line_width(cr, brush_across(v) / s);
+    cairo_move_to(cr, v->brush_x, v->brush_y);
+    cairo_line_to(cr, x, y);
+    cairo_stroke(cr);
+    cairo_destroy(cr);
+    v->brush_x = x;
+    v->brush_y = y;
+    g_clear_pointer(&node->mask_text, g_free);
+    outdate(v, node);
+    update_shown(v);
+}
+
+/* Start a stroke of the brush at the pointer, on the mask of the node that is being
+ * painted. A node with no mask has the blend everywhere, so taking some away starts from
+ * that, but a stroke that adds some starts from nowhere: it is there to say where the
+ * blend goes, which it could not while the blend was everywhere already. The mask as it
+ * was is kept, for the stroke to be taken back, and a change that was taken back before
+ * can no longer be made again. */
+static void start_stroke(Viewer *v, gboolean erasing)
+{
+    Node *node = v->masking;
+    cairo_surface_t *before = NULL;
+    if (node->mask) {
+        before = new_mask(v->img_w, v->img_h, FALSE);
+        if (!before)
+            return;
+        cairo_t *cr = cairo_create(before);
+        cairo_set_source_surface(cr, node->mask, 0, 0);
+        cairo_paint(cr);
+        cairo_destroy(cr);
+    } else {
+        cairo_surface_t *mask = new_mask(v->img_w, v->img_h, erasing);
+        if (!mask)
+            return;
+        set_mask(node, mask);
+    }
+    keep_step(v, v->steps, node, before);
+    g_ptr_array_set_size(v->redone, 0);
+    v->drag = DRAG_PAINT;
+    v->drag_node = node;
+    v->erasing = erasing;
+    paint_to(v, TRUE);
     graph_changed(v);
 }
 
@@ -971,6 +1244,8 @@ static void view_changed(Viewer *v)
         carry_node(v);
     } else if (v->drag == DRAG_SLIDER) {
         slide(v); /* the node has moved under the pointer */
+    } else if (v->drag == DRAG_PAINT) {
+        paint_to(v, FALSE); /* as the image has under the brush */
     } else if (v->drag == DRAG_VIEW) {
         /* Pick the image up from wherever it now is, so that after an edge has stopped it,
          * or the zoom has changed, it follows the pointer again at once. */
@@ -1047,10 +1322,16 @@ static void zoom_about(Viewer *v, double x, double y, double zoom)
 
 static void end_drag(Viewer *v)
 {
+    gboolean painted = v->drag == DRAG_PAINT;
     v->drag_button = 0;
     v->drag = DRAG_NONE;
     v->drag_node = NULL;
     update_lit(v);
+    /* Whether the graph is still as its file has it is looked into as a stroke begins
+     * and here, as it ends, but not at every step between: that takes the mask as a file
+     * holds it, which is too slow to work out as often. */
+    if (painted)
+        graph_changed(v);
 }
 
 static void set_colour(cairo_t *cr, guint32 rgb)
@@ -1312,22 +1593,35 @@ static void draw_placing(cairo_t *cr, GtkWidget *widget, Viewer *v)
  * A flag that the canvas's edge would cut off goes where it shows whole instead. One with
  * no room above or below goes beside its dot: left of the node, or right of it when the
  * left has no room either. One that reaches past the side of the canvas slides along the
- * node to stay inside. Either way it leaves the canvas only as the node itself does. */
-static void draw_flags(Viewer *v, cairo_t *cr, GtkWidget *widget, double x, double y)
+ * node to stay inside. Either way it leaves the canvas only as the node itself does.
+ *
+ * A node that has a mask, or whose mask is being painted, says so on a third flag, above
+ * its right end, which is lit while the brush is this node's. It is on no dot, so with no
+ * room above the node it goes below instead. */
+static void draw_flags(Viewer *v, cairo_t *cr, GtkWidget *widget, const Node *node, double x,
+                       double y)
 {
-    for (int port = 0; port < NODE_INPUTS; port++) {
-        char *markup = g_strdup_printf("<span size=\"x-small\">%s</span>", blend_inputs[port]);
+    gboolean masked = node->mask || node == v->masking;
+    for (int port = 0; port < NODE_INPUTS + masked; port++) {
+        gboolean mask = port == NODE_INPUTS;
+        char *markup = g_strdup_printf("<span size=\"x-small\">%s</span>",
+                                       mask ? "Mask" : blend_inputs[port]);
         PangoLayout *name = gtk_widget_create_pango_layout(widget, NULL);
         pango_layout_set_markup(name, markup, -1);
         g_free(markup);
         int name_w, name_h;
         pango_layout_get_pixel_size(name, &name_w, &name_h);
         double px, py, r = 3, w = name_w + 8, left = x - PORT_R;
-        double top = port == 0 ? y - FLAG_GAP - FLAG_H : y + NODE_H + FLAG_GAP;
+        double top = port == 1 ? y + NODE_H + FLAG_GAP : y - FLAG_GAP - FLAG_H;
         port_offset(KIND_BLEND, port, &px, &py);
 
-        gboolean beside = top < 0 || top + FLAG_H > v->view_h;
-        if (beside) {
+        gboolean beside = !mask && (top < 0 || top + FLAG_H > v->view_h);
+        if (mask) {
+            if (top < 0)
+                top = y + NODE_H + FLAG_GAP;
+            left = MAX(MIN(x + NODE_W + PORT_R - w, v->view_w - w), 0);
+            left = CLAMP(left, x - PORT_R - w, x + NODE_W + PORT_R - w);
+        } else if (beside) {
             left = x - PORT_R - FLAG_GAP - w;
             if (left < 0)
                 left = x + NODE_W + PORT_R + FLAG_GAP;
@@ -1338,7 +1632,7 @@ static void draw_flags(Viewer *v, cairo_t *cr, GtkWidget *widget, double x, doub
             left = CLAMP(left, x - PORT_R - w, x + NODE_W + PORT_R - w);
         }
         /* The stem only reaches a flag that is in its usual place. */
-        if (!beside && left == x - PORT_R) {
+        if (!mask && !beside && left == x - PORT_R) {
             set_colour(cr, 0x5d626b);
             cairo_rectangle(cr, x + px - 0.5, MIN(top, y + py), 1, fabs(top - y - py));
             cairo_fill(cr);
@@ -1352,7 +1646,7 @@ static void draw_flags(Viewer *v, cairo_t *cr, GtkWidget *widget, double x, doub
         set_colour(cr, 0x1c1d20);
         cairo_fill(cr);
         /* Dimmer than a wire, which may cross them. */
-        set_colour(cr, 0x8b9095);
+        set_colour(cr, mask && node == v->masking ? COLOUR_PICKED : 0x8b9095);
         cairo_move_to(cr, left + 4, top + (FLAG_H - name_h) / 2.0);
         pango_cairo_show_layout(cr, name);
         g_object_unref(name);
@@ -1455,6 +1749,7 @@ static void raise_node(Viewer *v, Node *node)
 static void free_node(gpointer data)
 {
     forget_output(data);
+    set_mask(data, NULL);
     g_free(data);
 }
 
@@ -1477,6 +1772,9 @@ static void remove_node(Viewer *v, Node *node)
         v->typing = NULL;
     if (v->menu == node)
         v->menu = NULL;
+    if (v->masking == node)
+        stop_masking(v);
+    forget_steps(v, node);
     if (v->lit == node)
         v->lit = NULL;
     if (v->hot.node == node)
@@ -1498,17 +1796,39 @@ static gboolean on_draw(GtkWidget *area, cairo_t *cr, Viewer *v)
     cairo_set_source_rgb(cr, 0.13, 0.13, 0.14);
     cairo_paint(cr);
 
-    if (v->shown) {
+    /* Show real pixels when magnified, and average them properly when shrunk. */
+    cairo_filter_t filter = v->zoom >= 2   ? CAIRO_FILTER_NEAREST
+                            : v->zoom >= 1 ? CAIRO_FILTER_BILINEAR
+                                           : CAIRO_FILTER_GOOD;
+    if (v->mask_view && v->masking) {
+        /* In place of the image, the mask that is being painted: white where it lets
+         * the blend show, through to black where it does not. A node with no mask yet
+         * blends everywhere, which is white all over. */
+        cairo_surface_t *mask = v->masking->mask;
+        cairo_save(cr);
+        cairo_translate(cr, drawn_origin(v, v->ox), drawn_origin(v, v->oy));
+        cairo_scale(cr, s, s);
+        cairo_rectangle(cr, 0, 0, v->img_w, v->img_h);
+        cairo_set_source_rgb(cr, mask ? 0 : 1, mask ? 0 : 1, mask ? 0 : 1);
+        cairo_fill_preserve(cr);
+        cairo_clip(cr);
+        if (mask) {
+            cairo_pattern_t *pattern = cairo_pattern_create_for_surface(mask);
+            cairo_pattern_set_extend(pattern, CAIRO_EXTEND_PAD);
+            cairo_pattern_set_filter(pattern, filter);
+            cairo_set_source_rgb(cr, 1, 1, 1);
+            cairo_mask(cr, pattern);
+            cairo_pattern_destroy(pattern);
+        }
+        cairo_restore(cr);
+    } else if (v->shown) {
         cairo_save(cr);
         cairo_translate(cr, drawn_origin(v, v->ox), drawn_origin(v, v->oy));
         cairo_scale(cr, s, s);
         cairo_set_source_surface(cr, v->shown, 0, 0);
         cairo_pattern_t *pattern = cairo_get_source(cr);
         cairo_pattern_set_extend(pattern, CAIRO_EXTEND_PAD);
-        /* Show real pixels when magnified, and average them properly when shrunk. */
-        cairo_pattern_set_filter(pattern, v->zoom >= 2   ? CAIRO_FILTER_NEAREST
-                                          : v->zoom >= 1 ? CAIRO_FILTER_BILINEAR
-                                                         : CAIRO_FILTER_GOOD);
+        cairo_pattern_set_filter(pattern, filter);
         cairo_rectangle(cr, 0, 0, v->img_w, v->img_h);
         cairo_fill(cr);
         cairo_restore(cr);
@@ -1521,7 +1841,7 @@ static gboolean on_draw(GtkWidget *area, cairo_t *cr, Viewer *v)
         double x, y;
         node_corner(v, node, &x, &y);
         if (node->kind == KIND_BLEND)
-            draw_flags(v, cr, area, x, y);
+            draw_flags(v, cr, area, node, x, y);
     }
     /* Wires run from dot to dot wherever the nodes now are, underneath all the nodes. */
     draw_wires(v, cr);
@@ -1562,6 +1882,24 @@ static gboolean on_draw(GtkWidget *area, cairo_t *cr, Viewer *v)
             stroke_wires(cr, LOOK_PLAIN, edges);
         }
         cairo_restore(cr);
+    }
+    /* The brush is a ring round the pointer wherever a press would paint with it, and
+     * for as long as it does: light, with a dark edge either side to show against any
+     * image. */
+    gboolean brush = v->drag == DRAG_PAINT ||
+                     (v->masking && !v->drag_button && !v->lit && v->menu_row < 0);
+    /* While its size is slid in the palette, where the pointer is, it shows in the
+     * middle of the canvas instead. */
+    if (v->brush_sliding || (brush && v->ptr_inside && !v->placing)) {
+        double x = v->brush_sliding ? v->view_w / 2.0 : v->ptr_x;
+        double y = v->brush_sliding ? v->view_h / 2.0 : v->ptr_y;
+        cairo_arc(cr, x, y, brush_across(v) / 2, 0, 2 * G_PI);
+        set_colour(cr, 0x151517);
+        cairo_set_line_width(cr, 3);
+        cairo_stroke_preserve(cr);
+        set_colour(cr, COLOUR_LIT);
+        cairo_set_line_width(cr, 1);
+        cairo_stroke(cr);
     }
     draw_placing(cr, area, v);
     if (v->menu)
@@ -1661,23 +1999,32 @@ static gboolean on_button_press(GtkWidget *area, GdkEventButton *e, Viewer *v)
      * that was pressed. On a wire it picks that wire. Whatever was picked before no longer
      * is. Let go again without a drag, a press on a node's strength starts typing it, one
      * on the button for its menu opens that, unless it was open, and one on its reset
-     * puts its settings back to nothing. */
+     * puts its settings back to nothing.
+     *
+     * While a mask is painted, the left button anywhere off the nodes is a stroke of the
+     * brush instead, which takes the blend away if Shift is held, and picks nothing. On
+     * another blend node, it makes that the node whose mask is painted. */
     int part;
     Node *node = e->button == GDK_BUTTON_PRIMARY ? node_at(v, e->x, e->y, &part) : NULL;
-    if (e->button == GDK_BUTTON_PRIMARY) {
+    gboolean paints = e->button == GDK_BUTTON_PRIMARY && v->masking && !node;
+    if (e->button == GDK_BUTTON_PRIMARY && !paints) {
         v->picked = node ? (Wire){ NULL, 0 } : wire_at(v, e->x, e->y);
         v->picked_node = node && part != OUTPUT ? node : NULL;
         v->keyed = NULL;
         if (v->picked.node)
             v->drag = DRAG_PICK;
     }
-    if (node && part == OUTPUT) {
+    if (paints) {
+        start_stroke(v, (e->state & GDK_SHIFT_MASK) != 0);
+    } else if (node && part == OUTPUT) {
         v->drag = DRAG_WIRE;
         v->drag_node = node;
     } else if (node) {
         double x, y;
         node_corner(v, node, &x, &y);
         raise_node(v, node);
+        if (v->masking && node->kind == KIND_BLEND)
+            v->masking = node;
         v->drag = DRAG_NODE;
         v->drag_node = node;
         v->from_x = node->x;
@@ -1704,12 +2051,18 @@ static void pointer_moved(Viewer *v, double x, double y)
 {
     v->ptr_x = x;
     v->ptr_y = y;
+    if (v->masking)
+        gtk_widget_queue_draw(v->area); /* the brush is drawn where the pointer is */
     if (!v->drag_button) {
         update_lit(v);
         return;
     }
     if (hypot(x - v->press_x, y - v->press_y) > CLICK_SLOP)
         v->moved = TRUE;
+    if (v->drag == DRAG_PAINT) {
+        paint_to(v, FALSE);
+        return;
+    }
     if (v->drag == DRAG_NODE) {
         carry_node(v);
         return;
@@ -1815,32 +2168,71 @@ static int item_at(double x, double y)
     return -1;
 }
 
-/* How far down the palette the button for one of the graph's commands is: they are one
- * below another, under the nodes. */
+/* How far down the palette the button for one of its commands is: they are one below
+ * another, under the nodes, with those for a mask a little apart from the graph's. */
 static double command_y(int command)
 {
-    return item_y(KINDS) + COMMAND_Y + command * (COMMAND_H + COMMAND_GAP);
+    return item_y(KINDS) + COMMAND_Y + command * (COMMAND_H + COMMAND_GAP) +
+           (command >= COMMAND_PAINT ? MASK_Y : 0);
 }
 
-/* The command whose button the palette has at (x, y), or -1. Save has no button to press
- * while it has nothing to save. */
+/* Whether there is anything for one of the palette's commands to do. Save needs something
+ * to save. Paint needs a blend node to be picked, for its mask to be painted, or one to
+ * be painted already, which it then stops. Show needs a mask to be painted, that being
+ * the one the canvas shows, and Remove needs the node to have a mask. */
+static gboolean command_able(Viewer *v, int command)
+{
+    Node *node = mask_node(v);
+    return command == COMMAND_SAVE     ? v->savable
+           : command == COMMAND_PAINT  ? node != NULL
+           : command == COMMAND_SHOW   ? v->masking != NULL
+           : command == COMMAND_REMOVE ? node && node->mask
+                                       : TRUE;
+}
+
+/* The command whose button the palette has at (x, y), or -1. One with nothing to do has
+ * no button to press. */
 static int command_at(Viewer *v, double x, double y)
 {
     for (int command = 0; command < COMMANDS; command++)
         if (x >= ITEM_X && x < ITEM_X + NODE_W && y >= command_y(command) &&
             y < command_y(command) + COMMAND_H)
-            return command == COMMAND_SAVE && !v->savable ? -1 : command;
+            return command_able(v, command) ? command : -1;
     return -1;
 }
 
+/* How far down the palette the track of the slider for the brush's size is: under the
+ * buttons for a mask. */
+static double brush_y(void)
+{
+    return command_y(COMMANDS - 1) + COMMAND_H + BRUSH_Y;
+}
+
+/* Whether that slider is at (x, y) in the palette. */
+static gboolean on_brush(double x, double y)
+{
+    return x >= ITEM_X + SLIDER_X - 0.5 && x <= ITEM_X + SLIDER_X + SLIDER_W + 0.5 &&
+           fabs(y - brush_y()) <= BRUSH_REACH;
+}
+
+/* Give the brush the size that the slider has at x in the palette: its sizes are spread
+ * evenly along it, from the smallest. */
+static void slide_brush(Viewer *v, double x)
+{
+    double along = CLAMP(x - ITEM_X - SLIDER_X, 0, SLIDER_W);
+    set_brush(v, round(along * (G_N_ELEMENTS(brushes) - 1) / SLIDER_W));
+}
+
 /* The palette's nodes show an open hand, which closes for as long as a node is carried,
- * and its buttons a pointing hand. */
+ * its buttons a pointing hand, and its slider arrows to either side. */
 static void palette_changed(Viewer *v)
 {
     GdkWindow *win = gtk_widget_get_window(v->palette);
     GdkCursor *cursor = v->placing                                            ? v->fist
+                        : v->brush_sliding                                    ? v->slide
                         : v->item_hover >= 0                                  ? v->hand
                         : v->command_hover >= 0 || v->command_pressed >= 0 ? v->point
+                        : v->brush_hover                                      ? v->slide
                                                                               : NULL;
     if (win && cursor != v->palette_cursor) {
         gdk_window_set_cursor(win, cursor);
@@ -1920,13 +2312,95 @@ static void put_number(GString *text, double number)
     g_string_append(text, figures);
 }
 
+static cairo_status_t write_png(void *closure, const unsigned char *data, unsigned int length)
+{
+    g_byte_array_append(closure, data, length);
+    return CAIRO_STATUS_SUCCESS;
+}
+
+/* The mask of a blend node that has one as a graph file holds it, which is the node's to
+ * keep: a PNG image as large as the mask, white where the node blends through to black
+ * where it does not, in base64. It is worked out once for as long as the mask stays as
+ * it is. */
+static const char *mask_text(Node *node)
+{
+    if (!node->mask_text) {
+        GByteArray *png = g_byte_array_new();
+        cairo_surface_write_to_png_stream(node->mask, write_png, png);
+        node->mask_text = g_base64_encode(png->data, png->len);
+        g_byte_array_unref(png);
+    }
+    return node->mask_text;
+}
+
+/* A PNG image that is being read, and how much of it has been. */
+typedef struct {
+    const guchar *data;
+    gsize length, at;
+} Reading;
+
+static cairo_status_t read_png(void *closure, unsigned char *data, unsigned int length)
+{
+    Reading *reading = closure;
+    if (length > reading->length - reading->at)
+        return CAIRO_STATUS_READ_ERROR;
+    memcpy(data, reading->data + reading->at, length);
+    reading->at += length;
+    return CAIRO_STATUS_SUCCESS;
+}
+
+/* The mask that a graph file holds as a PNG image in base64, for an image of some size,
+ * or NULL if that is not what it holds. The lighter the PNG is at a place the more of the
+ * blend that place gets, and where it lets through what is behind it the place gets none.
+ * One of another size than the image is stretched over it, since a graph can be opened
+ * with another image than it was saved with. */
+static cairo_surface_t *read_mask(const char *text, int w, int h)
+{
+    gsize length;
+    guchar *png = g_base64_decode(text, &length);
+    Reading reading = { png, length, 0 };
+    cairo_surface_t *given = cairo_image_surface_create_from_png_stream(read_png, &reading);
+    cairo_surface_t *light = cairo_image_surface_create(CAIRO_FORMAT_RGB24, w, h);
+    cairo_surface_t *mask = new_mask(w, h, FALSE);
+    g_free(png);
+    if (mask && cairo_surface_status(given) == CAIRO_STATUS_SUCCESS &&
+        cairo_surface_status(light) == CAIRO_STATUS_SUCCESS) {
+        cairo_t *cr = cairo_create(light);
+        cairo_scale(cr, (double)w / cairo_image_surface_get_width(given),
+                    (double)h / cairo_image_surface_get_height(given));
+        cairo_set_source_surface(cr, given, 0, 0);
+        cairo_pattern_set_extend(cairo_get_source(cr), CAIRO_EXTEND_PAD);
+        cairo_paint(cr);
+        cairo_destroy(cr);
+        cairo_surface_flush(light);
+        cairo_surface_flush(mask);
+        const guchar *lights = cairo_image_surface_get_data(light);
+        guchar *masks = cairo_image_surface_get_data(mask);
+        gsize light_stride = cairo_image_surface_get_stride(light);
+        gsize mask_stride = cairo_image_surface_get_stride(mask);
+        for (int y = 0; y < h; y++) {
+            const guint32 *from = (const guint32 *)(lights + y * light_stride);
+            guchar *to = masks + y * mask_stride;
+            for (int x = 0; x < w; x++)
+                to[x] = from[x] >> 8 & 0xff; /* its green, which says most of how light it is */
+        }
+        cairo_surface_mark_dirty(mask);
+    } else {
+        g_clear_pointer(&mask, cairo_surface_destroy);
+    }
+    cairo_surface_destroy(given);
+    cairo_surface_destroy(light);
+    return mask;
+}
+
 /* The graph as a file holds it, for the caller to free, which is JSON laid out for
  * reading: a line for each node, from the bottom one up. A node has an id, which is its
  * number counting from 1, its kind, where its centre is on the image and what it is set
- * to, and names the node that is wired into each of its inputs by that node's id. The view
- * goes in as well if it is asked for, by its zoom and the image point at the canvas's
- * top-left corner: nodes keep their size at every zoom, so it takes the same view to show
- * them laid out as they were. */
+ * to, and names the node that is wired into each of its inputs by that node's id. A blend
+ * node's mask comes last on its line, being the one thing there that is not for reading.
+ * The view goes in as well if it is asked for, by its zoom and the image point at the
+ * canvas's top-left corner: nodes keep their size at every zoom, so it takes the same view
+ * to show them laid out as they were. */
 static char *graph_text(Viewer *v, gboolean with_view)
 {
     GString *text = g_string_new(NULL);
@@ -1962,6 +2436,8 @@ static char *graph_text(Viewer *v, gboolean with_view)
             if (node->in[port] && g_ptr_array_find(v->nodes, node->in[port], &from))
                 g_string_append_printf(text, ", \"%s\": %u", input, from + 1);
         }
+        if (node->mask)
+            g_string_append_printf(text, ", \"mask\": \"%s\"", mask_text(node));
         g_string_append(text, " }");
     }
     g_string_append(text, v->nodes->len ? "\n  ]\n}\n" : "]\n}\n");
@@ -2243,12 +2719,14 @@ static gboolean read_integer(const Json *given, const char *label, const char *k
     return TRUE;
 }
 
-/* Read all of a node but its wires from what a graph file has for it. A blend node that
- * is given no mode or strength, or a colour node no setting, has those of a new one.
- * FALSE if the file does not say what the node is or where, or says anything that a node
- * cannot be. */
-static gboolean read_node(const Json *given, const char *label, Node *node, GError **error)
+/* Read all of a node but its wires from what a graph file has for it, for an image of
+ * some size. A blend node that is given no mode or strength, or a colour node no setting,
+ * has those of a new one, and a blend node that is given no mask has none. FALSE if the
+ * file does not say what the node is or where, or says anything that a node cannot be. */
+static gboolean read_node(const Json *given, const char *label, int w, int h, Node *node,
+                          GError **error)
 {
+    const Json *mask = json_member(given, "mask");
     const Json *kind = json_member(given, "kind"), *mode = json_member(given, "mode");
     const Json *x = json_member(given, "x"), *y = json_member(given, "y");
     int known = 0, moded = 0;
@@ -2275,6 +2753,14 @@ static gboolean read_node(const Json *given, const char *label, Node *node, GErr
     if (known == KIND_BLEND &&
         !read_integer(given, label, "strength", 0, 100, &node->strength, error))
         return FALSE;
+    if (known == KIND_BLEND && mask) {
+        node->mask = mask->type == JSON_STRING ? read_mask(mask->string, w, h) : NULL;
+        if (!node->mask) {
+            g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                        "Its %s has a mask that is not a PNG image in base64.", label);
+            return FALSE;
+        }
+    }
     for (int i = 0; known == KIND_COLOUR && i < SETTINGS; i++)
         if (!read_integer(given, label, setting_names[i], -SETTING_MAX, SETTING_MAX,
                           &node->setting[i], error))
@@ -2282,11 +2768,11 @@ static gboolean read_node(const Json *given, const char *label, Node *node, GErr
     return TRUE;
 }
 
-/* The nodes that a graph file holds, wired together, or NULL if it does not hold a graph
- * that the canvas could have: one whose nodes each have an id of their own, and whose
- * wires each go from a node with an output into an input of another, and never round in
- * a circle. */
-static GPtrArray *read_graph(const Json *file, GError **error)
+/* The nodes that a graph file holds, wired together, for an image of some size, or NULL
+ * if it does not hold a graph that the canvas could have: one whose nodes each have an id
+ * of their own, and whose wires each go from a node with an output into an input of
+ * another, and never round in a circle. */
+static GPtrArray *read_graph(const Json *file, int w, int h, GError **error)
 {
     const Json *version = json_member(file, "version"), *list = json_member(file, "nodes");
     if (!version || version->type != JSON_NUMBER || version->number < 1 ||
@@ -2321,7 +2807,7 @@ static GPtrArray *read_graph(const Json *file, GError **error)
             continue;
         }
         g_snprintf(label, sizeof label, "node %d", ids[i]);
-        sound = read_node(given, label, node, error);
+        sound = read_node(given, label, w, h, node, error);
     }
     for (guint i = 0; sound && i < count; i++) {
         const Json *given = g_ptr_array_index(list->values, i);
@@ -2394,10 +2880,12 @@ static gboolean open_graph(Viewer *v, const char *path, GError **error)
     if (g_file_get_contents(path, &text, &length, error))
         file = json_parse(text, length, error);
     if (file)
-        nodes = read_graph(file, error);
+        nodes = read_graph(file, v->img_w, v->img_h, error);
     if (nodes) {
         v->picked = v->hot = (Wire){ NULL, 0 };
         v->picked_node = v->keyed = v->typing = v->menu = v->lit = NULL;
+        stop_masking(v);
+        forget_steps(v, NULL);
         g_ptr_array_unref(v->nodes);
         v->nodes = nodes;
         graph_kept(v, path, FALSE);
@@ -2539,19 +3027,45 @@ static void settle(Viewer *v)
     stop_typing(v, TRUE);
     v->menu = NULL;
     v->command_pressed = -1;
+    v->brush_sliding = FALSE;
     end_placing(v);
     if (v->drag_button)
         end_drag(v);
     gtk_widget_queue_draw(v->area);
 }
 
-/* Do what one of the palette's buttons is for, which a key does as well: open a graph
- * from a file in place of this one, save this one to its file if there is anything to
- * save, or save it to another file. */
+/* Do what one of the palette's buttons is for, which a key does as well for all but the
+ * last: open a graph from a file in place of this one, save this one to its file if there
+ * is anything to save, or save it to another file; start painting the mask of the picked
+ * blend node, or stop painting one; have the canvas show the mask that is painted in
+ * place of the image, or the image again; or take away the mask of the node that is
+ * painted or picked, which leaves it blending everywhere. */
 static void run_command(Viewer *v, Command command)
 {
+    Node *node = mask_node(v);
+    /* Showing a mask or not is no reason to end the stroke that is painting it. */
+    if (command == COMMAND_SHOW) {
+        v->mask_view = !v->mask_view;
+        gtk_widget_queue_draw(v->area);
+        update_mask_commands(v);
+        return;
+    }
     settle(v);
-    if (command == COMMAND_SAVE && v->savable) {
+    if (command == COMMAND_PAINT) {
+        if (v->masking)
+            stop_masking(v);
+        else
+            v->masking = node;
+        gtk_widget_queue_draw(v->area);
+        update_lit(v);
+    } else if (command == COMMAND_REMOVE && node && node->mask) {
+        /* The mask is kept, for this to be taken back as a stroke is. */
+        keep_step(v, v->steps, node, g_steal_pointer(&node->mask));
+        g_ptr_array_set_size(v->redone, 0);
+        set_mask(node, NULL);
+        node_changed(v, node);
+        update_mask_commands(v);
+    } else if (command == COMMAND_SAVE && v->savable) {
         save_graph(v, FALSE);
     } else if (command == COMMAND_SAVE_AS) {
         save_graph(v, TRUE);
@@ -2572,11 +3086,14 @@ static gboolean on_delete(GtkWidget *window, GdkEvent *e, Viewer *v)
     return !may_discard(v, TRUE);
 }
 
-/* The button for one of the graph's commands: lit under the pointer, dark while it is
- * pressed, and faint while there is nothing for it to do. */
+/* The button for one of the palette's commands: lit under the pointer, dark while it is
+ * pressed, and faint while there is nothing for it to do. Paint is picked out for as long
+ * as a mask is being painted, and Show for as long as the canvas shows that mask. */
 static void draw_command(Viewer *v, cairo_t *cr, GtkWidget *widget, int command)
 {
-    gboolean able = command != COMMAND_SAVE || v->savable;
+    gboolean able = command_able(v, command);
+    gboolean on = v->masking &&
+                  (command == COMMAND_PAINT || (command == COMMAND_SHOW && v->mask_view));
     gboolean pressed = command == v->command_pressed && command == v->command_hover;
     gboolean lit = pressed || (command == v->command_hover && v->command_pressed < 0);
     double r = NODE_RADIUS, l = ITEM_X + 0.5, t = command_y(command) + 0.5;
@@ -2588,16 +3105,16 @@ static void draw_command(Viewer *v, cairo_t *cr, GtkWidget *widget, int command)
     cairo_arc(cr, l + r, t + h - r, r, G_PI_2, G_PI);
     cairo_arc(cr, l + r, t + r, r, G_PI, 3 * G_PI_2);
     cairo_close_path(cr);
-    set_colour(cr, pressed ? 0x1c1d20 : 0x3a3d44);
+    set_colour(cr, pressed || on ? 0x1c1d20 : 0x3a3d44);
     cairo_fill_preserve(cr);
-    set_colour(cr, lit ? COLOUR_LIT : able ? 0x7a808a : 0x4a4d54);
+    set_colour(cr, lit ? COLOUR_LIT : on ? COLOUR_PICKED : able ? 0x7a808a : 0x4a4d54);
     cairo_set_line_width(cr, 1);
     cairo_stroke(cr);
 
     PangoLayout *label = gtk_widget_create_pango_layout(widget, commands[command]);
     int label_w, label_h;
     pango_layout_get_pixel_size(label, &label_w, &label_h);
-    set_colour(cr, able ? 0xececec : 0x6b7079);
+    set_colour(cr, on ? COLOUR_PICKED : able ? 0xececec : 0x6b7079);
     cairo_move_to(cr, ITEM_X + (NODE_W - label_w) / 2.0,
                   command_y(command) + (COMMAND_H - label_h) / 2.0);
     pango_cairo_show_layout(cr, label);
@@ -2642,8 +3159,35 @@ static gboolean on_palette_draw(GtkWidget *palette, cairo_t *cr, Viewer *v)
     g_free(markup);
     g_free(label);
     g_object_unref(title);
+    /* Under those, what there is to do with the mask of a blend node. */
+    title = gtk_widget_create_pango_layout(palette, "Mask");
+    set_colour(cr, 0x9a9da3);
+    cairo_move_to(cr, ITEM_X, command_y(COMMAND_PAINT) - MASK_TITLE_Y);
+    pango_cairo_show_layout(cr, title);
+    g_object_unref(title);
     for (int command = 0; command < COMMANDS; command++)
         draw_command(v, cr, palette, command);
+    /* Last, a slider for how far across the brush is, named above its track as a colour
+     * node's are, with the size in figures at the other end. */
+    int label_w, label_h;
+    gboolean sliding = v->brush_sliding || (v->brush_hover && !v->placing);
+    char *size = g_strdup_printf("<small>%d px</small>", brushes[v->brush]);
+    title = gtk_widget_create_pango_layout(palette, NULL);
+    pango_layout_set_markup(title, "<small>Brush</small>", -1);
+    pango_layout_get_pixel_size(title, NULL, &label_h);
+    set_colour(cr, 0xb4b8c0);
+    cairo_move_to(cr, ITEM_X + SLIDER_X, brush_y() - 11 - label_h / 2.0);
+    pango_cairo_show_layout(cr, title);
+    pango_layout_set_markup(title, size, -1);
+    pango_layout_get_pixel_size(title, &label_w, &label_h);
+    set_colour(cr, sliding ? COLOUR_LIT : 0xb4b8c0);
+    cairo_move_to(cr, ITEM_X + SLIDER_X + SLIDER_W - label_w, brush_y() - 11 - label_h / 2.0);
+    pango_cairo_show_layout(cr, title);
+    g_free(size);
+    g_object_unref(title);
+    cairo_set_line_width(cr, 1);
+    draw_slider(cr, ITEM_X + SLIDER_X, brush_y(),
+                v->brush * SLIDER_W / (G_N_ELEMENTS(brushes) - 1.0), 0, sliding, FALSE);
     draw_placing(cr, palette, v);
     return TRUE;
 }
@@ -2663,19 +3207,44 @@ static gboolean on_palette_press(GtkWidget *palette, GdkEventButton *e, Viewer *
         v->place_dx = e->x - ITEM_X;
         v->place_dy = e->y - item_y(kind);
         place_at(v, e->x, e->y);
-    } else if (e->type == GDK_BUTTON_PRESS && e->button == GDK_BUTTON_PRIMARY && !v->placing) {
+    } else if (e->type == GDK_BUTTON_PRESS && e->button == GDK_BUTTON_PRIMARY && !v->placing &&
+               !v->brush_sliding && on_brush(e->x, e->y)) {
+        /* The knob comes to the pointer, as a node's does, and the canvas shows how
+         * large that makes the brush. */
+        v->brush_sliding = TRUE;
+        v->brush_from = v->brush;
+        slide_brush(v, e->x);
+        palette_changed(v);
+        gtk_widget_queue_draw(v->area);
+    } else if (e->type == GDK_BUTTON_PRESS && e->button == GDK_BUTTON_PRIMARY && !v->placing &&
+               !v->brush_sliding) {
         v->command_pressed = command_at(v, e->x, e->y);
         palette_changed(v);
     }
     return TRUE;
 }
 
+/* Leave the slider for the brush's size where it has got to. */
+static void end_brush_sliding(Viewer *v)
+{
+    if (!v->brush_sliding)
+        return;
+    v->brush_sliding = FALSE;
+    palette_changed(v);
+    gtk_widget_queue_draw(v->area);
+}
+
 static gboolean on_palette_motion(GtkWidget *palette, GdkEventMotion *e, Viewer *v)
 {
     int hover = item_at(e->x, e->y), command = command_at(v, e->x, e->y);
-    gboolean changed = hover != v->item_hover || command != v->command_hover;
+    gboolean brush = on_brush(e->x, e->y);
+    gboolean changed = hover != v->item_hover || command != v->command_hover ||
+                       brush != v->brush_hover;
     v->item_hover = hover;
     v->command_hover = command;
+    v->brush_hover = brush;
+    if (v->brush_sliding)
+        slide_brush(v, e->x);
     if (v->placing)
         place_at(v, e->x, e->y);
     else if (changed)
@@ -2685,6 +3254,11 @@ static gboolean on_palette_motion(GtkWidget *palette, GdkEventMotion *e, Viewer 
 
 static gboolean on_palette_release(GtkWidget *palette, GdkEventButton *e, Viewer *v)
 {
+    if (e->button == GDK_BUTTON_PRIMARY && v->brush_sliding) {
+        slide_brush(v, e->x);
+        end_brush_sliding(v);
+        return TRUE;
+    }
     /* A button does its command once it is let go, if the pointer is still on it. */
     if (e->button == GDK_BUTTON_PRIMARY && v->command_pressed >= 0) {
         int command = v->command_pressed;
@@ -2707,6 +3281,7 @@ static gboolean on_palette_crossing(GtkWidget *palette, GdkEventCrossing *e, Vie
 {
     v->item_hover = e->type == GDK_ENTER_NOTIFY ? item_at(e->x, e->y) : -1;
     v->command_hover = e->type == GDK_ENTER_NOTIFY ? command_at(v, e->x, e->y) : -1;
+    v->brush_hover = e->type == GDK_ENTER_NOTIFY && on_brush(e->x, e->y);
     /* GDK holds back the motion that crossed the palette's edge until the next event
      * arrives, so the crossing itself has to move the node. */
     if (v->placing)
@@ -2721,6 +3296,7 @@ static gboolean on_palette_grab_broken(GtkWidget *palette, GdkEventGrabBroken *e
     v->command_pressed = -1;
     palette_changed(v);
     end_placing(v);
+    end_brush_sliding(v);
     return FALSE;
 }
 
@@ -2728,7 +3304,10 @@ static gboolean on_key_press(GtkWidget *window, GdkEventKey *e, Viewer *v)
 {
     double cx = v->view_w / 2.0, cy = v->view_h / 2.0;
     /* With Ctrl, O opens a graph and S saves this one, or with Shift as well saves it to
-     * another file. A strength that was being typed is kept first. */
+     * another file. Z takes back the last change to a mask, a stroke of the brush or its
+     * removal, which is the stroke under way if there is one, and with Shift as well makes
+     * again the last change that was taken back, as Y does. A strength that was being
+     * typed is kept first. */
     guint held = e->state & gtk_accelerator_get_default_mod_mask();
     guint letter = gdk_keyval_to_lower(e->keyval);
     gboolean shift = (held & GDK_SHIFT_MASK) != 0;
@@ -2740,6 +3319,13 @@ static gboolean on_key_press(GtkWidget *window, GdkEventKey *e, Viewer *v)
             run_command(v, COMMAND_OPEN);
         return TRUE;
     }
+    if ((held & ~GDK_SHIFT_MASK) == GDK_CONTROL_MASK &&
+        (letter == GDK_KEY_z || letter == GDK_KEY_y)) {
+        gboolean again = shift || letter == GDK_KEY_y;
+        settle(v);
+        take_back(v, again ? v->redone : v->steps, again ? v->steps : v->redone);
+        return TRUE;
+    }
     /* While a strength is typed, every other key goes to it and none does anything else. */
     if (v->typing) {
         type_key(v, e->keyval);
@@ -2748,15 +3334,21 @@ static gboolean on_key_press(GtkWidget *window, GdkEventKey *e, Viewer *v)
     switch (e->keyval) {
     case GDK_KEY_Escape:
         /* Puts back a node that is being dragged, into the palette or to where it was,
-         * a wire that is being pulled out, and a slider that is being slid. Failing
-         * those, shuts the open menu, and failing that leaves nothing picked. */
-        if (v->placing) {
+         * a wire that is being pulled out, a slider that is being slid, and a mask that
+         * a stroke is being painted on. Failing those, shuts the open menu, failing that
+         * stops painting a mask, and failing that leaves nothing picked. Before any of
+         * those, puts the brush back to the size it had if that is being slid. */
+        if (v->brush_sliding) {
+            set_brush(v, v->brush_from);
+            end_brush_sliding(v);
+        } else if (v->placing) {
             end_placing(v);
         } else if (v->menu && !v->drag_button) {
             v->menu = NULL;
             gtk_widget_queue_draw(v->area);
             update_lit(v);
-        } else if (v->drag == DRAG_NODE || v->drag == DRAG_WIRE || v->drag == DRAG_SLIDER) {
+        } else if (v->drag == DRAG_NODE || v->drag == DRAG_WIRE || v->drag == DRAG_SLIDER ||
+                   v->drag == DRAG_PAINT) {
             if (v->drag == DRAG_NODE) {
                 v->drag_node->x = v->from_x;
                 v->drag_node->y = v->from_y;
@@ -2765,14 +3357,19 @@ static gboolean on_key_press(GtkWidget *window, GdkEventKey *e, Viewer *v)
                 int least, most;
                 *slider_value(v->drag_node, v->drag_slider, &least, &most) = v->from_value;
                 node_changed(v, v->drag_node);
+            } else if (v->drag == DRAG_PAINT) {
+                take_back(v, v->steps, v->redone); /* the stroke is the last change */
             }
             gtk_widget_queue_draw(v->area);
             end_drag(v);
+        } else if (v->masking && !v->drag_button) {
+            run_command(v, COMMAND_PAINT);
         } else if (v->picked.node || v->picked_node) {
             v->picked.node = NULL;
             v->picked_node = NULL;
             v->keyed = NULL;
             gtk_widget_queue_draw(v->area);
+            update_mask_commands(v);
         } else {
             return FALSE;
         }
@@ -2810,6 +3407,28 @@ static gboolean on_key_press(GtkWidget *window, GdkEventKey *e, Viewer *v)
             return FALSE;
         }
         return TRUE;
+    case GDK_KEY_m:
+    case GDK_KEY_M:
+        /* Starts painting the mask of the picked blend node, or stops painting one. */
+        if (!mask_node(v))
+            return FALSE;
+        run_command(v, COMMAND_PAINT);
+        return TRUE;
+    case GDK_KEY_v:
+    case GDK_KEY_V:
+        /* Has the canvas show the mask that is being painted, or the image again. */
+        if (!v->masking)
+            return FALSE;
+        run_command(v, COMMAND_SHOW);
+        return TRUE;
+    case GDK_KEY_bracketleft:
+    case GDK_KEY_bracketright: {
+        /* Takes the brush that paints a mask down a size, or up one, unless its size is
+         * being slid, when it stays with the pointer. */
+        if (!v->brush_sliding)
+            set_brush(v, v->brush + (e->keyval == GDK_KEY_bracketleft ? -1 : 1));
+        return TRUE;
+    }
     case GDK_KEY_0:
     case GDK_KEY_KP_0:
         fit(v);
@@ -2883,8 +3502,11 @@ int main(int argc, char **argv)
     v.name = g_path_get_basename(argv[1]);
     v.zoom = 1;
     v.nodes = g_ptr_array_new_with_free_func(free_node);
+    v.steps = g_ptr_array_new_with_free_func(free_step);
+    v.redone = g_ptr_array_new_with_free_func(free_step);
     v.lit_port = BODY;
     v.menu_row = -1;
+    v.brush = BRUSH;
     v.item_hover = -1;
     v.command_hover = v.command_pressed = -1;
     cairo_surface_t *nowhere = cairo_image_surface_create(CAIRO_FORMAT_A8, 1, 1);
@@ -2951,6 +3573,8 @@ int main(int argc, char **argv)
     g_clear_object(&v.slide);
     g_clear_object(&v.text);
     cairo_destroy(v.probe);
+    g_ptr_array_unref(v.steps);
+    g_ptr_array_unref(v.redone);
     g_clear_pointer(&v.shown, cairo_surface_destroy);
     cairo_surface_destroy(v.thumb);
     cairo_surface_destroy(v.image);

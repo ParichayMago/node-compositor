@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Drives the viewer and its node palette with real pointer input and checks what they draw
-and which cursor they show, and that a graph comes back from the file it is saved to.
+and which cursor they show, that a mask painted on the canvas keeps a blend to where the
+brush went, and that a graph comes back from the file it is saved to.
 
 Run through `make test`, which supplies a headless X display.
 """
 
+import base64
 import ctypes
 import json
 import math
@@ -19,7 +21,7 @@ from fractions import Fraction
 import gi
 
 gi.require_version("GdkPixbuf", "2.0")
-from gi.repository import GdkPixbuf  # noqa: E402
+from gi.repository import GdkPixbuf, GLib  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VIEWER = os.path.join(ROOT, "build", "viewer")
@@ -53,6 +55,11 @@ FLAG_REACH = 13  # how far above and below the node those flags reach
 GRAPH_Y = 316  # how far down the palette its nodes end, and what it shows of the graph begins
 COMMAND_Y, COMMAND_ROW = 368, 30  # the first of the buttons there, and how far down the next is
 COMMANDS = ("open", "save", "save as")  # what those buttons do, from the top
+MASK_Y = 496  # the first of the buttons under those, which are for a Blend node's mask
+MASK_COMMANDS = ("paint", "show", "remove")
+BRUSHES = (2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256)  # how far across a brush can be
+BRUSH = 32  # how far across the brush that paints a mask is, until told otherwise
+BRUSH_Y = 602  # how far down the palette the track of the slider for that is
 
 
 def xdo(*args):
@@ -2726,6 +2733,9 @@ def graph_checks(cursor, source):
             (graph({**one, "base": 2}, {**two, "layer": 1}), "node 2 has a wire into its layer from node 1"),
             (graph(one, {**eye, "input": 2}), "node 2 has a wire into its input from node 2"),
             (graph({**one, "base": 2}, eye), "node 1 has a wire into its base from node 2"),
+            (graph({**one, "mask": 255}, two), "node 1 has a mask that is not a PNG image"),
+            (graph({**one, "mask": ""}, two), "node 1 has a mask that is not a PNG image"),
+            (graph(one, {**two, "mask": "bm90IGEgUE5H"}), "node 2 has a mask that is not a PNG image"),
         ]
         env = dict(os.environ, GSETTINGS_BACKEND="memory")
         for text, why in wrong:
@@ -2738,6 +2748,633 @@ def graph_checks(cursor, source):
         missing = os.path.join(tmp, "third.json")
         tried = subprocess.run([VIEWER, IMAGE, missing], env=env, capture_output=True, text=True, timeout=10)
         assert tried.returncode == 1 and "third.json" in tried.stderr, tried.stderr
+
+
+def brushed(strokes, everywhere=False):
+    """Where on the image a mask lets a blend show after some strokes of the brush, each
+    given as whether it adds the blend or takes it away, how far across the brush is, and
+    the points of the image that it starts and ends at. A row for each row of the image,
+    with True or False for each pixel, or None for one on the soft edge of a stroke that
+    changed it, which is somewhere between. With no mask to start from the blend is
+    everywhere for a stroke that takes it away, and nowhere for one that adds it."""
+    if strokes and not everywhere:
+        everywhere = not strokes[0][0]
+    cover = [[everywhere] * IMAGE_W for _ in range(IMAGE_H)]
+    for adds, across, (x0, y0), (x1, y1) in strokes:
+        dx, dy = x1 - x0, y1 - y0
+        for j, row in enumerate(cover):
+            for i in range(IMAGE_W):
+                x, y = i + 0.5 - x0, j + 0.5 - y0
+                along = max(0, min(1, (x * dx + y * dy) / (dx * dx + dy * dy))) if dx or dy else 0
+                away = math.hypot(x - along * dx, y - along * dy)
+                if away <= across / 2 - 1.5:
+                    row[i] = adds
+                elif away < across / 2 + 1.5 and row[i] != adds:
+                    row[i] = None
+    return cover
+
+
+def strays(shown, cover, inside, outside):
+    """How many pixels of some rows are not what a mask makes them: those of one image
+    where it lets the blend show, and those of another where it does not. The pixels that
+    are in between count for nothing."""
+    count = 0
+    for row, covered, within, without in zip(shown, cover, inside, outside):
+        for i, blended in enumerate(covered):
+            wanted = within if blended else without
+            count += blended is not None and row[i * 3 : i * 3 + 3] != wanted[i * 3 : i * 3 + 3]
+    return count
+
+
+def mask_flag(rows, corner):
+    """What the flag above the right end of the Blend node at a corner says of its mask:
+    None if there is no flag, "lit" if its name is, as while the mask is painted, and
+    otherwise "plain"."""
+    right, top = corner[0] + NODE_W + PORT_R, corner[1] - FLAG_REACH
+    if rows[top + 5][(right - 2) * 3 : (right - 1) * 3] != FLAG:
+        return None
+    name = [rows[y][x * 3 : x * 3 + 3] for y in range(top, top + 11) for x in range(right - 30, right)]
+    return "lit" if any(r >= 0xC0 and b < 0x90 for r, g, b in name) else "plain"
+
+
+def mask_checks(cursor, source):
+    """A Blend node is given a mask that is painted on the canvas with a brush: it blends
+    where the brush has been and leaves the rest of the image as it was. The mask is saved
+    with the graph and comes back with it."""
+    rest = (300, 560)  # a place on the canvas with nothing near it
+    first, blend, other, preview = (40, 60), (230, 100), (230, 200), (620, 110)
+    dark = doubled(source, "multiply", 100)
+    everywhere = brushed([], everywhere=True)
+    white, black = [b"\xff" * IMAGE_W * 3] * IMAGE_H, [b"\0" * IMAGE_W * 3] * IMAGE_H
+    # Multiplied by itself, nearly all of the image is darker, which shows where a mask
+    # lets that through.
+    darker = strays(dark, everywhere, source, source)
+    assert darker > IMAGE_W * IMAGE_H * 9 // 10, f"the blend changes only {darker} pixels of the image"
+
+    def body(corner):
+        """A point on the node at a corner that is on none of its dots, nor on a slider."""
+        return (corner[0] + NODE_W // 2, corner[1] + 12)
+
+    def command(name):
+        """The middle of one of the palette's buttons for a mask."""
+        return (ITEM_X + NODE_W // 2, MASK_Y + 12 + COMMAND_ROW * MASK_COMMANDS.index(name))
+
+    def held(path):
+        """What a graph file holds, which is JSON."""
+        with open(path, encoding="utf-8") as file:
+            return json.load(file)
+
+    def mask_of(path):
+        """The mask that a graph file has for its Blend node: a row of values for each row
+        of the image, from 0 for none of the blend to 255 for all of it."""
+        given = next(node for node in held(path)["nodes"] if "base" in node)["mask"]
+        loader = GdkPixbuf.PixbufLoader.new_with_type("png")
+        loader.write(base64.b64decode(given, validate=True))
+        loader.close()
+        pixbuf = loader.get_pixbuf()
+        assert (pixbuf.get_width(), pixbuf.get_height()) == (IMAGE_W, IMAGE_H), "a mask of another size"
+        return [row[::3] for row in rgb_rows(pixbuf)]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        kept = os.path.join(tmp, "masked.json")
+        session = Session(tmp)
+        try:
+            win = session.win
+            left, top = (win.w - IMAGE_W) // 2, (win.h - IMAGE_H) // 2
+            win.wait_for_bounds((left, top, left + IMAGE_W, top + IMAGE_H), what="on opening to paint a mask")
+
+            def image(rows):
+                """The part of the canvas where the image is."""
+                return [row[left * 3 : (left + IMAGE_W) * 3] for row in rows[top : top + IMAGE_H]]
+
+            def at(x, y):
+                """Where a point of the image is on the canvas."""
+                return (left + x, top + y)
+
+            def shows(cover, what, brush=None, view=False):
+                """Wait for the canvas to show the image blended where a mask lets it be,
+                and as it is everywhere else, or if it is to show the mask itself, white
+                where that lets the blend be and black everywhere else. A brush that is
+                still at a point of the image has a ring round it, which is left out."""
+
+                def ring(i, j):
+                    away = math.hypot(i + 0.5 - brush[0], j + 0.5 - brush[1]) if brush else 0
+                    return abs(away - BRUSH / 2) < 2.5
+
+                seen = [
+                    [None if ring(i, j) else lets for i, lets in enumerate(row)]
+                    for j, row in enumerate(cover)
+                ]
+                within, without = (white, black) if view else (dark, source)
+                win.wait_for(0, what, lambda rows: strays(image(rows), seen, within, without))
+
+            def stroke(*points, erase=False):
+                """Drag the brush through some points of the image, with Shift held if it is
+                to take the blend away, and leave the pointer away from the image."""
+                if erase:
+                    xdo("keydown", "shift")
+                win.drag(*(at(*point) for point in points))
+                if erase:
+                    xdo("keyup", "shift")
+                win.move(*rest)
+
+            def button(name, able, what):
+                """Point at one of the palette's buttons for a mask, and check whether it is
+                a button just now: one shows a pointing hand."""
+                win.move(*command(name))
+                if able:
+                    cursor.expect("pointer", what)
+                    return
+                deadline = time.monotonic() + 2
+                while cursor.name() == "pointer":
+                    assert time.monotonic() < deadline, f"{what}: a pointing hand"
+                    time.sleep(0.02)
+
+            def flags(*expected, what):
+                """Wait for the two Blend nodes to say this of their masks."""
+                win.wait_for(expected, what, lambda rows: (mask_flag(rows, blend), mask_flag(rows, other)))
+
+            def size(across):
+                """The point on the palette's slider for the brush that stands for a size."""
+                along = round(BRUSHES.index(across) * 100 / (len(BRUSHES) - 1))
+                return (ITEM_X + SLIDER_X + along, BRUSH_Y)
+
+            def sized(across, what, lit=False):
+                """Wait for that slider's knob to be where a size is, to within a pixel."""
+
+                def off(rows):
+                    along, shown = knob(rows, (PALETTE_W + ITEM_X, 0), BRUSH_Y)
+                    return abs(along - BRUSHES.index(across) * 100 / (len(BRUSHES) - 1)) > 1 or shown != lit
+
+                win.wait_for(False, what, off, palette=True)
+
+            def brush_ring(point, across, what):
+                """Wait for the brush to show round the pointer at a place on the canvas:
+                a ring so far across, with a dark edge a pixel wide inside and out."""
+                win.move(ITEM_X + 60, 20)
+                without = win.settled()
+                win.move(*point)
+                reach = across // 2 + 2
+                box = (point[0] - reach, point[1] - reach, point[0] + reach, point[1] + reach)
+                win.wait_for(box, what, lambda rows: changed_bounds(rows, without))
+
+            # An Image node goes into both inputs of a Blend node, which multiplies them at
+            # full strength, and that into a Preview node: the canvas shows the image
+            # darkened all over. A second Blend node has no wires.
+            items = (IMAGE_Y, ITEM_Y, ITEM_Y, PREVIEW_Y)
+            for item_y, corner in zip(items, (first, blend, other, preview)):
+                win.drag((ITEM_X + 30, item_y + 12), (corner[0] + 30, corner[1] + 12))
+            win.drag(dot(first, OUTPUT), dot(blend, 0))
+            win.drag(dot(first, OUTPUT), dot(blend, 1))
+            win.drag(dot(blend, OUTPUT), dot(preview, 0, inputs=1))
+            win.move(blend[0] + BUTTON[0], blend[1] + BUTTON[1])
+            xdo("click", 1)
+            row = MENU_ROW * MODES.index("multiply") + 10
+            win.move(blend[0] + MENU_X + MENU_W // 2, blend[1] + MENU_Y + row)
+            cursor.expect("pointer", "pointing at a mode to mask")
+            xdo("click", 1)
+            win.move(blend[0] + FIGURE_X + 18, blend[1] + FIGURE_Y + 8)
+            cursor.expect("text", "pointing at a strength to mask")
+            xdo("click", 1)
+            xdo("key", "1", "0", "0", "Return", "Escape")
+            win.move(*rest)
+            shows(everywhere, "a Blend node with no mask")
+            flags(None, None, what="Blend nodes with no masks")
+
+            # With no Blend node picked there is no mask to paint: Paint is no button, M
+            # does nothing, and the canvas is still dragged about by the image.
+            button("paint", False, "Paint with nothing picked")
+            xdo("click", 1)
+            xdo("key", "m")
+            button("remove", False, "Remove with nothing picked")
+            win.move(*at(40, 30))
+            cursor.expect("grab", "over the image with no mask to paint")
+            plain = win.settled()
+            win.move(*body(first))
+            xdo("click", 1)
+            button("paint", False, "Paint with an Image node picked")
+            xdo("key", "m", "Escape")
+            win.move(*at(40, 30))
+            cursor.expect("grab", "over the image with an Image node picked")
+            assert win.settled() == plain, "M did something with no Blend node picked"
+
+            # With one picked, Paint is a button, and it takes up a brush: over the canvas
+            # the pointer is a cross in a ring as far across as the brush, and the node
+            # has a flag that says so. Nothing is painted yet, and the graph is as it was.
+            win.move(*body(blend))
+            xdo("click", 1)
+            button("remove", False, "Remove with a Blend node picked that has no mask")
+            button("show", False, "Show with no mask being painted")
+            button("paint", True, "Paint with a Blend node picked")
+            picked = win.settled()
+            xdo("click", 1)
+            flags("lit", None, what="after clicking Paint")
+            painting = win.settled()
+            flag = changed_bounds(painting, picked)
+            right, above = blend[0] + NODE_W + PORT_R, blend[1] - FLAG_REACH
+            assert flag[1:] == (above, right, above + 11) and 20 < right - flag[0] < 45, flag
+            brush_ring(at(40, 30), BRUSH, "the brush over the image")
+            cursor.expect("crosshair", "over the image with a mask to paint")
+            brush_ring((left - 60, top + 30), BRUSH, "the brush beside the image")
+            cursor.expect("crosshair", "beside the image with a mask to paint")
+            # It shows wherever a press would paint, which is not on a node, where the
+            # pointer is as it ever was.
+            win.move(*body(preview))
+            cursor.expect("grab", "over a node with a mask to paint")
+            lit = (preview[0], preview[1], preview[0] + NODE_W, preview[1] + NODE_H)
+            win.wait_for(lit, "over a node with a mask to paint", lambda rows: changed_bounds(rows, painting))
+            win.move(*rest)
+            shows(everywhere, "before the brush has painted anything")
+
+            # A stroke across the image leaves the blend where the brush went and nowhere
+            # else: the rest of the image is as the Image node puts it out. It starts as
+            # soon as the button goes down, with a dab the size of the brush.
+            strokes = [(True, BRUSH, (30, 48), (30, 48))]
+            win.move(*at(30, 48))
+            xdo("mousedown", 1)
+            shows(brushed(strokes), "a dab of the brush", brush=(30, 48))
+            cursor.expect("crosshair", "while painting a mask")
+            strokes.append((True, BRUSH, (30, 48), (110, 48)))
+            for x in range(40, 111, 10):
+                win.move(*at(x, 48))
+                time.sleep(0.02)
+            xdo("mouseup", 1)
+            win.move(*rest)
+            shows(brushed(strokes), "a stroke of the brush")
+            # V has the canvas show the mask itself in place of the image, white where the
+            # brush went and black everywhere else, and then the image again.
+            masked = win.settled()
+            xdo("key", "v")
+            shows(brushed(strokes), "the mask of a stroke of the brush", view=True)
+            xdo("key", "v")
+            win.wait_for(True, "after pressing V again", lambda rows: rows == masked)
+            flags("lit", None, what="after painting a mask")
+            button("remove", True, "Remove with a mask to remove")
+            win.move(*rest)
+
+            # Another adds to it, and with Shift held one takes the blend away again.
+            strokes.append((True, BRUSH, (100, 20), (120, 80)))
+            stroke((100, 20), (120, 80))
+            shows(brushed(strokes), "a second stroke of the brush")
+            strokes.append((False, BRUSH, (72, 10), (72, 90)))
+            stroke((72, 10), (72, 90), erase=True)
+            shows(brushed(strokes), "a stroke with Shift held")
+            masked = win.settled()
+
+            # Ctrl+Z takes back the last stroke, whole, and then the one before it, as far
+            # back as the first, which leaves the node with no mask again. With nothing
+            # left to take back it does nothing.
+            xdo("key", "ctrl+z")
+            shows(brushed(strokes[:3]), "after taking back a stroke")
+            xdo("key", "ctrl+z")
+            shows(brushed(strokes[:2]), "after taking back a second stroke")
+            button("remove", True, "Remove with one stroke left of a mask")
+            xdo("key", "ctrl+z")
+            win.move(*rest)
+            shows(everywhere, "after taking back the first stroke")
+            button("remove", False, "Remove after taking back the first stroke")
+            win.move(*rest)
+            bare = win.settled()
+            xdo("key", "ctrl+z")
+            time.sleep(0.3)
+            assert win.settled() == bare, "Ctrl+Z did something with no stroke to take back"
+            # Ctrl+Shift+Z makes again what was last taken back, and so does Ctrl+Y, until
+            # there is a new stroke: what was taken back before that is gone for good.
+            xdo("key", "ctrl+shift+z")
+            shows(brushed(strokes[:2]), "after making the first stroke again")
+            xdo("key", "ctrl+y")
+            shows(brushed(strokes[:3]), "after making the second stroke again")
+            stroke((72, 10), (72, 90), erase=True)
+            shows(brushed(strokes), "after a new stroke in place of one taken back")
+            xdo("key", "ctrl+y", "ctrl+shift+z")
+            time.sleep(0.3)
+            win.wait_for(True, "after Ctrl+Y with nothing to make again", lambda rows: rows == masked)
+
+            # Esc puts the mask back as it was before the stroke that is under way, and
+            # the brush is still there for the next.
+            win.move(*at(20, 20))
+            xdo("mousedown", 1)
+            win.move(*at(60, 80))
+            given_up = strokes + [(True, BRUSH, (20, 20), (60, 80))]
+            shows(brushed(given_up), "a stroke to give up", brush=(60, 80))
+            xdo("key", "Escape")
+            win.move(*at(70, 85))
+            xdo("mouseup", 1)
+            cursor.expect("crosshair", "after giving up a stroke")
+            win.move(*rest)
+            win.wait_for(True, "after giving up a stroke", lambda rows: rows == masked)
+
+            # ] makes the brush larger and [ smaller, a size at a time, and the ring shows
+            # how large. A click is a dab of it.
+            xdo("key", "bracketright")
+            strokes.append((True, 48, (40, 60), (40, 60)))
+            win.move(*at(40, 60))
+            xdo("click", 1)
+            win.move(*rest)
+            shows(brushed(strokes), "a dab of a larger brush")
+            xdo("key", "bracketleft", "bracketleft")
+            strokes.append((False, 24, (40, 60), (40, 60)))
+            win.move(*at(40, 60))
+            xdo("keydown", "shift")
+            xdo("click", 1)
+            xdo("keyup", "shift")
+            win.move(*rest)
+            shows(brushed(strokes), "a dab of a smaller brush with Shift held")
+            brush_ring(rest, 24, "a smaller brush")
+            xdo("key", "bracketright")
+            brush_ring(rest, BRUSH, "the brush at the size it had")
+
+            # The palette has a slider for the size of the brush, whose knob has kept up
+            # with those keys. Sliding it shows the brush in the middle of the canvas, as
+            # large as it is making it, and Esc puts it back to the size it had.
+            sized(BRUSH, "the slider for a brush of the size it had")
+            win.move(ITEM_X + 60, 20)
+            unslid = win.settled()
+            win.move(*size(BRUSH))
+            cursor.expect("ew-resize", "over the slider for the brush")
+            xdo("mousedown", 1)
+            win.move(*size(64))
+            sized(64, "the slider for a larger brush", lit=True)
+            middle = (win.w // 2 - 34, win.h // 2 - 34, win.w // 2 + 34, win.h // 2 + 34)
+            win.wait_for(middle, "the brush while it is sized", lambda rows: changed_bounds(rows, unslid))
+            xdo("key", "Escape")
+            xdo("mouseup", 1)
+            sized(BRUSH, "the slider after giving up a size", lit=True)
+            win.wait_for(None, "after giving up a size", lambda rows: changed_bounds(rows, unslid))
+            # Slid to the left it makes a brush small enough for an edge, down to one that
+            # is two pixels across, and [ still takes that down a size.
+            win.drag(size(BRUSH), size(6))
+            sized(6, "the slider for a smaller brush", lit=True)
+            strokes.append((True, 6, (132, 8), (132, 8)))
+            win.move(*at(132, 8))
+            xdo("click", 1)
+            win.move(*rest)
+            shows(brushed(strokes), "a dab of a brush small enough for an edge")
+            unmarked = strays(image(win.capture()), brushed(strokes[:-1]), dark, source)
+            assert unmarked, "a dab of a brush small enough for an edge left no mark"
+            brush_ring(rest, 6, "a brush small enough for an edge")
+            xdo("key", "bracketleft")
+            sized(4, "the slider after pressing [")
+            win.drag(size(4), (ITEM_X - 10, BRUSH_Y))
+            sized(2, "the slider at its left end")
+            win.drag(size(2), size(BRUSH))
+            sized(BRUSH, "the slider back at the size it had", lit=True)
+            brush_ring(rest, BRUSH, "the brush back at the size it had")
+
+            # Nodes are still moved while a mask is painted, and the middle button still
+            # moves the view, neither of which paints anything.
+            win.drag(body(first), (body(first)[0], body(first)[1] + 30))
+            first = (first[0], first[1] + 30)
+            win.move(*rest)
+            nodes = sorted([first, blend, other, preview])
+            panned = sorted((x + 30, y + 20) for x, y in nodes)
+            win.wait_for(nodes, "after moving a node with a mask to paint", nodes_shown)
+            shows(brushed(strokes), "after moving a node with a mask to paint")
+            win.move(*at(40, 30))
+            xdo("mousedown", 2)
+            cursor.expect("grabbing", "with the middle button down and a mask to paint")
+            win.move(*at(70, 50))
+            xdo("mouseup", 2)
+            win.move(rest[0] + 30, rest[1] + 20)
+            win.wait_for(panned, "after moving the view with a mask to paint", nodes_shown)
+            win.move(*at(70, 50))
+            xdo("mousedown", 2)
+            win.move(*at(40, 30))
+            xdo("mouseup", 2)
+            win.move(*rest)
+            win.wait_for(nodes, "after moving the view back", nodes_shown)
+            shows(brushed(strokes), "after moving the view with a mask to paint")
+
+            # A press on another Blend node takes the brush to that node's mask, which a
+            # stroke then starts. That node feeds nothing, so the canvas shows no change.
+            # A press on the first one brings the brush back.
+            win.move(*body(other))
+            xdo("click", 1)
+            flags("plain", "lit", what="after pressing another Blend node")
+            stroke((20, 80), (60, 80))
+            shows(brushed(strokes), "after painting the mask of a node that feeds nothing")
+            # The mask that the canvas can show is the one being painted, so that node's
+            # is there to be seen all the same. Show is a button for it, as V is a key.
+            unshown = win.settled()
+            button("show", True, "Show while painting a mask")
+            xdo("click", 1)
+            win.move(*rest)
+            unseen = brushed([(True, BRUSH, (20, 80), (60, 80))])
+            shows(unseen, "the mask of a node that feeds nothing", view=True)
+            # A press on the first node shows that one's mask instead.
+            win.move(*body(blend))
+            xdo("click", 1)
+            win.move(*rest)
+            shows(brushed(strokes), "the mask of the first node again", view=True)
+            win.move(*body(other))
+            xdo("click", 1)
+            button("show", True, "Show while the canvas shows a mask")
+            xdo("click", 1)
+            win.move(*rest)
+            win.wait_for(True, "after clicking Show again", lambda rows: rows == unshown)
+            win.move(*body(blend))
+            xdo("click", 1)
+            flags("lit", "plain", what="after pressing the first Blend node again")
+
+            # The brush is as large on the canvas at every zoom, so on a fitted image it
+            # covers less of it. That zoom shows six pixels for each of the image's.
+            xdo("key", "0")
+            session.titled("*Untitled", 600, "after fitting a view to paint in")
+            fitted = ((win.w - IMAGE_W * 6) // 2, (win.h - IMAGE_H * 6) // 2)
+            fine = (70, 60)
+            win.move(fitted[0] + fine[0] * 6, fitted[1] + fine[1] * 6)
+            cursor.expect("crosshair", "over a fitted image with a mask to paint")
+            xdo("click", 1)
+            xdo("key", "1")
+            session.titled("*Untitled", 100, "after painting in a fitted view")
+            win.move(*rest)
+            strokes.append((True, BRUSH / 6, fine, fine))
+            shows(brushed(strokes), "a dab on a fitted image")
+            unmarked = strays(image(win.capture()), brushed(strokes[:-1]), dark, source)
+            assert unmarked, "a dab on a fitted image left no mark"
+
+            # Esc puts the brush down, as do M and Paint, each of which also takes it up
+            # again. The mask stays, with a flag that says the node has one, and the
+            # canvas is dragged about by the image once more. It shows a mask only for as
+            # long as the brush is there to paint it, which it can be seen to do there:
+            # putting it down brings the image back, and Show is no button without it.
+            xdo("key", "v")
+            shows(brushed(strokes), "a mask showing before the brush is put down", view=True)
+            strokes.append((True, BRUSH, (20, 75), (50, 75)))
+            stroke((20, 75), (50, 75))
+            shows(brushed(strokes), "a stroke on a mask that is showing", view=True)
+            xdo("key", "Escape")
+            flags("plain", "plain", what="after putting the brush down")
+            button("show", False, "Show with the brush put down")
+            win.move(*at(40, 30))
+            cursor.expect("grab", "over the image with the brush put down")
+            win.drag(at(40, 30), at(70, 50))
+            win.move(rest[0] + 30, rest[1] + 20)
+            win.wait_for(panned, "after dragging the image with the brush put down", nodes_shown)
+            win.drag(at(70, 50), at(40, 30))
+            win.move(*rest)
+            shows(brushed(strokes), "after dragging the image with the brush put down")
+            win.move(*body(blend))
+            xdo("click", 1)
+            xdo("key", "m")
+            flags("lit", "plain", what="after pressing M")
+            win.move(*rest)
+            shows(brushed(strokes), "after taking the brush up again")
+            xdo("key", "m")
+            flags("plain", "plain", what="after pressing M again")
+            button("paint", True, "Paint with the brush put down")
+            xdo("click", 1)
+            flags("lit", "plain", what="after clicking Paint again")
+            xdo("click", 1)
+            flags("plain", "plain", what="after clicking Paint a third time")
+
+            # The graph is saved with its masks, each last on its node's line: a PNG image
+            # the size of the image, white where the node blends and black where it does
+            # not.
+            xdo("key", "Escape")
+            win.move(*rest)
+            before = win.settled()
+            xdo("key", "ctrl+s")
+            session.choose("Save Graph", kept, "saving a graph with a mask")
+            session.alone("after saving a graph with a mask")
+            session.titled("masked.json", 100, "after saving a graph with a mask")
+            cover = brushed(strokes)
+            painted = list(strokes)
+            mask = mask_of(kept)
+            wrong = [
+                (i, j, mask[j][i])
+                for j in range(IMAGE_H)
+                for i in range(IMAGE_W)
+                if cover[j][i] is not None and mask[j][i] != (255 if cover[j][i] else 0)
+            ]
+            assert not wrong, f"the mask in the file is not as it was painted: {wrong[:8]}"
+            soft = any(0 < value < 255 for row in mask for value in row)
+            assert soft, "the mask in the file has no soft edge"
+            with open(kept, encoding="utf-8") as file:
+                lines = [line for line in file.read().split("\n") if '"blend"' in line]
+            ended = [re.search(r', "mask": "[A-Za-z0-9+/]+=*" },?$', line) is not None for line in lines]
+            assert ended == [True, True], lines
+        finally:
+            session.close()
+
+        # Another viewer, started with the graph, has the mask as it was painted, and
+        # that is no change to the graph.
+        session = Session(tmp, kept)
+        try:
+            session.win.move(*rest)
+            session.win.wait_for(True, "on opening with a masked graph", lambda rows: rows == before)
+            session.titled("masked.json", 100, "on opening with a masked graph")
+        finally:
+            session.close()
+        # So has one that opens it from the box that asks for a file.
+        session = Session(tmp)
+        try:
+            win = session.win
+            win.wait_for([], "on opening without the masked graph", nodes_shown)
+            xdo("key", "ctrl+o")
+            session.choose("Open Graph", kept, "opening a graph with a mask")
+            session.alone("after opening a graph with a mask")
+            win.move(*rest)
+            win.wait_for(True, "after opening a graph with a mask", lambda rows: rows == before)
+            session.titled("masked.json", 100, "after opening a graph with a mask")
+
+            # Remove is there for the picked Blend node if it has a mask, which it takes
+            # away: the node blends everywhere again, and has no flag.
+            button("remove", False, "Remove with nothing picked in a graph with masks")
+            win.move(*body(blend))
+            xdo("click", 1)
+            button("remove", True, "Remove with a masked Blend node picked")
+            xdo("click", 1)
+            win.move(*rest)
+            shows(everywhere, "after removing a mask")
+            flags(None, "plain", what="after removing a mask")
+            session.titled("*masked.json", 100, "after removing a mask")
+            # Ctrl+Z takes that back as it does a stroke, which leaves the graph as its
+            # file has it, and Ctrl+Shift+Z removes the mask again.
+            xdo("key", "ctrl+z")
+            flags("plain", "plain", what="after taking back the removal of a mask")
+            shows(brushed(painted), "after taking back the removal of a mask")
+            session.titled("masked.json", 100, "after taking back the removal of a mask")
+            xdo("key", "ctrl+shift+z")
+            shows(everywhere, "after removing a mask again")
+            flags(None, "plain", what="after removing a mask again")
+            session.titled("*masked.json", 100, "after removing a mask again")
+            button("remove", False, "Remove after removing a mask")
+
+            # With no mask the blend is everywhere, which is what a first stroke with
+            # Shift held takes it away from.
+            xdo("key", "m")
+            flags("lit", "plain", what="after pressing M in a graph from a file")
+            strokes = [(False, BRUSH, (20, 30), (120, 60))]
+            stroke(*strokes[0][2:], erase=True)
+            shows(brushed(strokes), "a first stroke with Shift held")
+
+            # Remove also takes away the mask that is being painted, and leaves the brush
+            # for a new one. A stroke that Esc gives up leaves the node with none again.
+            button("remove", True, "Remove while painting a mask")
+            xdo("click", 1)
+            win.move(*rest)
+            shows(everywhere, "after removing a mask while painting it")
+            flags("lit", "plain", what="after removing a mask while painting it")
+            # A node with no mask blends everywhere, so what the canvas shows for its
+            # mask is white all over.
+            xdo("key", "v")
+            shows(everywhere, "the mask of a node that has none", view=True)
+            xdo("key", "v")
+            shows(everywhere, "after showing the mask of a node that has none")
+            win.move(*at(30, 30))
+            xdo("mousedown", 1)
+            shows(brushed([(True, BRUSH, (30, 30), (30, 30))]), "a first stroke to give up", brush=(30, 30))
+            xdo("key", "Escape")
+            xdo("mouseup", 1)
+            win.move(*rest)
+            shows(everywhere, "after giving up a first stroke")
+            button("remove", False, "Remove after giving up a first stroke")
+
+            # Saved again, the node has no mask in the file, and the other still has.
+            xdo("key", "Escape", "ctrl+s")
+            session.titled("masked.json", 100, "after saving a graph with a mask removed")
+            blends = [node for node in held(kept)["nodes"] if node["kind"] == "blend"]
+            assert {"base" in node: "mask" in node for node in blends} == {True: False, False: True}, blends
+        finally:
+            session.close()
+
+        # A mask written by hand need not be as large as the image: it is stretched over
+        # it. This one is two pixels, white and black, which leaves the blend on the left
+        # of the image and none of it on the right.
+        hand = os.path.join(tmp, "hand.json")
+        two = GdkPixbuf.Pixbuf.new_from_bytes(
+            GLib.Bytes.new(bytes((255, 255, 255, 0, 0, 0))), GdkPixbuf.Colorspace.RGB, False, 8, 2, 1, 6
+        )
+        png = base64.b64encode(two.save_to_bufferv("png", [], [])[1]).decode()
+        with open(hand, "w", encoding="utf-8") as file:
+            json.dump(
+                {
+                    "version": 1,
+                    "nodes": [
+                        {"id": 1, "kind": "image", "x": -200, "y": -100},
+                        {"id": 2, "kind": "blend", "x": 0, "y": -100, "mode": "multiply", "strength": 100}
+                        | {"base": 1, "layer": 1, "mask": png},
+                        {"id": 3, "kind": "preview", "x": 200, "y": -100, "input": 2},
+                    ],
+                },
+                file,
+            )
+        session = Session(tmp, hand)
+        try:
+            win = session.win
+            win.move(*rest)
+            half = [True if i < 34 else False if i >= 110 else None for i in range(IMAGE_W)]
+            shows([half] * IMAGE_H, "a mask of another size than the image")
+            # In between it goes from the one to the other by degrees.
+            middle = slice(IMAGE_W // 2 * 3, IMAGE_W // 2 * 3 + 3)
+            shown = image(win.capture())
+            ends = [(dark[j][middle], source[j][middle]) for j in range(IMAGE_H)]
+            graded = [j for j in range(IMAGE_H) if shown[j][middle] not in ends[j]]
+            assert len(graded) > IMAGE_H // 2, "a stretched mask has a hard edge"
+            session.titled("hand.json", 100, "on opening a mask of another size")
+        finally:
+            session.close()
 
 
 def main():
@@ -2912,6 +3549,7 @@ def main():
         viewer.terminate()
         viewer.wait()
     graph_checks(cursor, source)
+    mask_checks(cursor, source)
     print("ok")
 
 
