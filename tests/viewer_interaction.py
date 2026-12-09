@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Drives the viewer and its node palette with real pointer input and checks what they draw
-and which cursor they show.
+and which cursor they show, and that a graph comes back from the file it is saved to.
 
 Run through `make test`, which supplies a headless X display.
 """
 
 import ctypes
+import json
 import math
 import os
 import re
@@ -21,6 +22,7 @@ gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import GdkPixbuf  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+VIEWER = os.path.join(ROOT, "build", "viewer")
 IMAGE = os.path.join(ROOT, "fixtures", "still.png")
 IMAGE_W, IMAGE_H = 144, 96
 ZOOM_STEP = 1.2
@@ -48,6 +50,9 @@ MENU_X, MENU_Y, MENU_W, MENU_ROW = 6, 25, 84, 20  # where that menu opens, and t
 MODES = ("normal", "multiply", "screen")  # in the menu's order
 FLAG = bytes((0x1C, 0x1D, 0x20))  # behind the names of a Blend node's inputs, above and below it
 FLAG_REACH = 13  # how far above and below the node those flags reach
+GRAPH_Y = 316  # how far down the palette its nodes end, and what it shows of the graph begins
+COMMAND_Y, COMMAND_ROW = 368, 30  # the first of the buttons there, and how far down the next is
+COMMANDS = ("open", "save", "save as")  # what those buttons do, from the top
 
 
 def xdo(*args):
@@ -71,8 +76,22 @@ class XFixesCursorImage(ctypes.Structure):
     ]
 
 
+class XClientMessageEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("window", ctypes.c_ulong),
+        ("message_type", ctypes.c_ulong),
+        ("format", ctypes.c_int),
+        ("data", ctypes.c_long * 5),
+        ("room", ctypes.c_long * 24),  # for the largest event there is, which Xlib may read
+    ]
+
+
 class Cursor:
-    """Reads the name of the cursor the X server is showing."""
+    """Reads the name of the cursor the X server is showing, and asks windows to close."""
 
     def __init__(self):
         self.x11 = ctypes.CDLL("libX11.so.6")
@@ -82,6 +101,28 @@ class Cursor:
         self.xfixes.XFixesGetCursorImage.restype = ctypes.POINTER(XFixesCursorImage)
         self.xfixes.XFixesGetCursorImage.argtypes = [ctypes.c_void_p]
         self.display = self.x11.XOpenDisplay(None)
+
+    def ask_to_close(self, wid):
+        """Ask a window to close, as a window manager does when its close button is pressed."""
+        self.x11.XInternAtom.restype = ctypes.c_ulong
+        self.x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        self.x11.XSendEvent.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_int,
+            ctypes.c_long,
+            ctypes.POINTER(XClientMessageEvent),
+        ]
+        self.x11.XFlush.argtypes = [ctypes.c_void_p]
+        event = XClientMessageEvent(
+            type=33,  # ClientMessage
+            window=int(wid),
+            message_type=self.x11.XInternAtom(self.display, b"WM_PROTOCOLS", False),
+            format=32,
+        )
+        event.data[0] = self.x11.XInternAtom(self.display, b"WM_DELETE_WINDOW", False)
+        self.x11.XSendEvent(self.display, int(wid), False, 0, ctypes.byref(event))
+        self.x11.XFlush(self.display)
 
     def name(self):
         image = self.xfixes.XFixesGetCursorImage(self.display)
@@ -424,9 +465,10 @@ def palette_checks(win, cursor, opened):
             for point in points:
                 win.move(*point)
 
-    def changes(before, below=0):
-        """Check for wait_for: the bounds of what differs from before, from a row down."""
-        return lambda rows: changed_bounds(rows[below:], before[below:])
+    def changes(before, below=0, above=None):
+        """Check for wait_for: the bounds of what differs from before, from a row down, and
+        as far as another if one is given."""
+        return lambda rows: changed_bounds(rows[below:above], before[below:above])
 
     # The palette's node shows an open hand and the rest of the palette does not.
     win.move(ITEM_X + 30, ITEM_Y + NODE_H + 6)
@@ -462,7 +504,10 @@ def palette_checks(win, cursor, opened):
     win.wait_for([first], "the dropped node under the pointer", lit_shown)
     cursor.expect("grab", "after dropping a node")
     win.wait_for_bounds(opened, what="after dropping a node on the image")
-    win.wait_for(None, "the palette after dropping a node", changes(palette, below=300), palette=True)
+    # Below its nodes the palette shows that the graph is no longer the empty one it was.
+    win.wait_for(
+        None, "the palette after dropping a node", changes(palette, below=300, above=GRAPH_Y), palette=True
+    )
 
     # The node belongs to the canvas: it pans with the image.
     dx, dy = 70, -40
@@ -514,7 +559,7 @@ def palette_checks(win, cursor, opened):
     xdo("mouseup", 1)
     cursor.expect("grab", "after letting go of nothing")
     assert win.settled() == both, "a node was dropped after Escape"
-    assert win.capture(palette=True)[300:] == palette[300:], "the palette is left changed"
+    assert win.capture(palette=True)[300:GRAPH_Y] == palette[300:GRAPH_Y], "the palette is left changed"
     return panned, second
 
 
@@ -2015,9 +2060,605 @@ def color_checks(win, cursor, nodes, source, opened):
     win.wait_for([first, second, preview], "after removing the Color node", nodes_shown)
     shows(source, "after removing the Color node")
 
+class Session:
+    """A viewer of its own, opened on the image and on a graph file if one is given, with
+    the boxes that it opens over its window. It keeps its settings, its list of recent
+    files and the folder it last used in a folder of its own, away from those of whoever
+    runs the checks, and its boxes for choosing a file start in that folder unless the
+    viewer says otherwise."""
+
+    def __init__(self, tmp, *graph):
+        settings = os.path.join(tmp, "config", "glib-2.0", "settings")
+        os.makedirs(settings, exist_ok=True)
+        with open(os.path.join(settings, "keyfile"), "w", encoding="utf-8") as file:
+            file.write("[org/gtk/settings/file-chooser]\nstartup-mode='cwd'\n")
+        env = dict(
+            os.environ,
+            GSETTINGS_BACKEND="keyfile",
+            XDG_CONFIG_HOME=os.path.join(tmp, "config"),
+            XDG_DATA_HOME=os.path.join(tmp, "data"),
+            XDG_STATE_HOME=os.path.join(tmp, "state"),
+        )
+        self.viewer = subprocess.Popen([VIEWER, IMAGE, *graph], env=env, cwd=tmp)
+        try:
+            self.wid = xdo(
+                "search", "--sync", "--all", "--onlyvisible", "--pid", self.viewer.pid, "--name", "still.png"
+            ).split()[0]
+            self.win = Window(self.wid)
+            xdo("windowfocus", "--sync", self.wid)
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        self.viewer.terminate()
+        self.viewer.wait()
+
+    def boxes(self):
+        """The boxes that are open over the window, each with its title."""
+        found = subprocess.run(
+            ["xdotool", "search", "--onlyvisible", "--pid", str(self.viewer.pid)],
+            capture_output=True,
+            text=True,
+        ).stdout.split()
+        boxes = {}
+        for wid in found:
+            try:
+                if wid != self.wid:
+                    boxes[wid] = xdo("getwindowname", wid)
+            except subprocess.CalledProcessError:
+                pass  # it shut in the meantime
+        return boxes
+
+    def box(self, title, what):
+        """Wait for a box with some title to open, which then takes what is typed. The ones
+        that ask or tell something have no title, and the ones that choose a file do."""
+        deadline = time.monotonic() + 5
+        while True:
+            boxes = self.boxes()
+            if list(boxes.values()) == [title]:
+                xdo("windowfocus", "--sync", *boxes)
+                return next(iter(boxes))
+            assert time.monotonic() < deadline, f"{what}: expected a box titled {title!r}, found {boxes}"
+            time.sleep(0.05)
+
+    def alone(self, what):
+        """Wait for the window to have no box over it, and give it the keys again."""
+        deadline = time.monotonic() + 5
+        while self.boxes():
+            assert time.monotonic() < deadline, f"{what}: left open {self.boxes()}"
+            time.sleep(0.05)
+        xdo("windowfocus", "--sync", self.wid)
+
+    def choose(self, title, path, what):
+        """Give a file's name to the box that asks for one, and accept it."""
+        chooser = self.box(title, what)
+        # A box to save with has the name ready to type over, and one to open with takes a
+        # name once it is asked to.
+        xdo("key", "ctrl+a" if title == "Save Graph" else "ctrl+l")
+        xdo("type", path)
+        # It takes the name as it was typed once it has looked through the folder, which
+        # takes it a moment: before that, Enter would have it finish the name off with
+        # that of a file there, or do nothing. Enter is pressed again if nothing comes of
+        # it, though not at once, when it would answer whatever box opens next.
+        time.sleep(0.6)
+        deadline = time.monotonic() + 8
+        while chooser in self.boxes():
+            assert time.monotonic() < deadline, f"{what}: the box did not take {path}"
+            xdo("key", "Return")
+            patience = time.monotonic() + 1.5
+            while chooser in self.boxes() and time.monotonic() < patience:
+                time.sleep(0.05)
+
+    def answer(self, key, what):
+        """Press a key in the box that asks or tells something."""
+        self.box("", what)
+        xdo("key", key)
+
+    def titled(self, graph, zoom, what):
+        """Wait for the window's title to name a graph, if there is one to speak of, then
+        the image and the zoom."""
+        title = f"{graph} \u2014 still.png \u2014 {zoom}%" if graph else f"still.png \u2014 {zoom}%"
+        deadline = time.monotonic() + 3
+        while (found := xdo("getwindowname", self.wid)) != title:
+            assert time.monotonic() < deadline, f"{what}: expected the title {title!r}, found {found!r}"
+            time.sleep(0.05)
+
+    def quiet(self, what):
+        """Give a box time to open, and check that none has."""
+        time.sleep(0.4)
+        assert not self.boxes(), f"{what}: opened {self.boxes()}"
+
+
+def graph_checks(cursor, source):
+    """A graph is saved to a file and opened from it again, in another viewer, with its
+    nodes, its wires and what each node is set to as they were."""
+    rest = (300, 560)  # a place on the canvas with nothing near it
+    pan = (40, 30)  # how far the view is moved before the graph is saved
+    notch = (360, 200)  # where it is later zoomed about
+    track = SETTING_Y + 2 * SETTING_ROW  # how far down a Color node its Saturation slider is
+
+    def moved(corner, zoom=1):
+        """Where the node that was dropped at a corner is once the view has been moved, and
+        then zoomed if it has: a node keeps its size, and its centre a place on the image."""
+        size = (NODE_W, COLOR_H if corner == color else NODE_H)
+        middle = [corner[i] + pan[i] + size[i] / 2 for i in range(2)]
+        return tuple(round(notch[i] + (middle[i] - notch[i]) * zoom - size[i] / 2) for i in range(2))
+
+    def command(name):
+        """The middle of one of the palette's buttons for the graph."""
+        return (ITEM_X + NODE_W // 2, COMMAND_Y + 12 + COMMAND_ROW * COMMANDS.index(name))
+
+    def saturation(corner, value):
+        """The point on a Color node's Saturation slider that stands for a value."""
+        return (corner[0] + SLIDER_X + (value + 100) // 2, corner[1] + track)
+
+    def held(path):
+        """What a graph file holds, which is JSON."""
+        with open(path, encoding="utf-8") as file:
+            return json.load(file)
+
+    def set_to(path, kind, setting):
+        """What a graph file has one of the settings of its node of some kind as."""
+        return next(node[setting] for node in held(path)["nodes"] if node["kind"] == kind)
+
+    first, second, blend, color, preview = (40, 60), (40, 160), (230, 100), (420, 80), (620, 110)
+    mixed = adjusted(doubled(source, "multiply", 73), brightness=20, contrast=-30, saturation=40)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        kept, other = os.path.join(tmp, "first.json"), os.path.join(tmp, "second.json")
+
+        # A viewer opens with no graph to speak of, and so with nothing for Save to do: its
+        # button is no button, where Open and Save As show a pointing hand.
+        session = Session(tmp)
+        try:
+            win = session.win
+            left, top = (win.w - IMAGE_W) // 2, (win.h - IMAGE_H) // 2
+            win.wait_for_bounds((left, top, left + IMAGE_W, top + IMAGE_H), what="on opening again")
+            session.titled(None, 100, "on opening again")
+            for name in ("open", "save as"):
+                win.move(*command(name))
+                cursor.expect("pointer", f"pointing at the button to {name}")
+            win.move(*command("save"))
+            deadline = time.monotonic() + 2
+            while cursor.name() == "pointer":
+                assert time.monotonic() < deadline, "a pointing hand on Save with nothing to save"
+                time.sleep(0.02)
+            xdo("click", 1)
+            xdo("key", "ctrl+s")
+            session.quiet("Save with nothing to save")
+            # Nor has it a view to save while there is no file for that to go in.
+            xdo("key", "plus")
+            session.titled(None, 120, "after zooming with no graph")
+            win.move(*command("open"))
+            win.move(*command("save"))
+            xdo("click", 1)
+            session.quiet("Save with only a view to save")
+            assert cursor.name() != "pointer", "a pointing hand on Save with only a view to save"
+            xdo("key", "1")
+            win.wait_for_bounds((left, top, left + IMAGE_W, top + IMAGE_H), what="back at actual size")
+            win.move(*rest)
+            empty = win.capture(palette=True)
+
+            # Two Image nodes go into a Blend node, that into a Color node and that into a
+            # Preview node, and every setting there is gets one that a new node does not have.
+            items = (IMAGE_Y, IMAGE_Y, ITEM_Y, COLOR_Y, PREVIEW_Y)
+            for item_y, corner in zip(items, (first, second, blend, color, preview)):
+                win.drag((ITEM_X + 30, item_y + 12), (corner[0] + 30, corner[1] + 12))
+            win.drag(dot(first, OUTPUT), dot(blend, 0))
+            win.drag(dot(second, OUTPUT), dot(blend, 1))
+            win.drag(dot(blend, OUTPUT), dot(color, 0, inputs=1, height=COLOR_H))
+            win.drag(dot(color, OUTPUT, height=COLOR_H), dot(preview, 0, inputs=1))
+            win.move(blend[0] + BUTTON[0], blend[1] + BUTTON[1])
+            xdo("click", 1)
+            row = MENU_ROW * MODES.index("multiply") + 10
+            win.move(blend[0] + MENU_X + MENU_W // 2, blend[1] + MENU_Y + row)
+            cursor.expect("pointer", "pointing at a mode to save")
+            xdo("click", 1)
+            win.move(blend[0] + FIGURE_X + 18, blend[1] + FIGURE_Y + 8)
+            cursor.expect("text", "pointing at a strength to save")
+            xdo("click", 1)
+            xdo("key", "7", "3", "Return")
+            for slider, value in enumerate((20, -30, 40)):
+                y = color[1] + SETTING_Y + slider * SETTING_ROW
+                win.drag((color[0] + SLIDER_X + 50, y), (color[0] + SLIDER_X + (value + 100) // 2, y))
+            # The view moves too, and nothing is left picked.
+            win.drag(rest, (rest[0] + pan[0], rest[1] + pan[1]))
+            xdo("key", "Escape")
+            win.move(*rest)
+            before = win.settled()
+
+            def image(rows):
+                """The part of the canvas where the image is."""
+                x, y = left + pan[0], top + pan[1]
+                return [row[x * 3 : (x + IMAGE_W) * 3] for row in rows[y : y + IMAGE_H]]
+
+            def whole(rows, zoom=1):
+                """Whether the canvas shows the whole graph: each node, with a wire into
+                each of its inputs."""
+                low = sorted(moved(corner, zoom) for corner in (first, second, blend, preview))
+                tall = moved(color, zoom)
+                return (
+                    nodes_shown(rows) == low
+                    and nodes_shown(rows, COLOR_H) == [tall]
+                    and wire_into(rows, moved(blend, zoom), 0)
+                    and wire_into(rows, moved(blend, zoom), 1)
+                    and wire_into(rows, tall, 0, inputs=1, height=COLOR_H)
+                    and wire_into(rows, moved(preview, zoom), 0, inputs=1)
+                )
+
+            assert whole(before), "the graph to save is not all there"
+            assert knob(before, moved(blend)) == (73, False), knob(before, moved(blend))
+            assert image(before) == mixed, "the graph to save does not show what it makes of the image"
+            session.titled("*Untitled", 100, "with a graph that no file has")
+            changed = win.capture(palette=True)
+            assert changed[:GRAPH_Y] == empty[:GRAPH_Y], "a graph changed the palette's nodes"
+            assert changed[GRAPH_Y:] != empty[GRAPH_Y:], "the palette shows no change to the graph"
+
+            # Ctrl+S asks where to save a graph that has no file, and saves it there. The
+            # window is then named for the file, and Save has nothing more to do.
+            xdo("key", "ctrl+s")
+            session.choose("Save Graph", kept, "saving a graph for the first time")
+            session.alone("after saving a graph")
+            session.titled("first.json", 100, "after saving a graph")
+            # The file is JSON that reads as the graph does: the view, by the point of the
+            # image at the centre of the canvas, then a line for each node from the bottom
+            # one up, which are the ones that were pressed last. A node has its centre's
+            # place on the image, and the ids of the nodes that are wired into it.
+            image, blended = {"kind": "image", "x": -308}, {"mode": "multiply", "strength": 73}
+            adjusted_by = {"brightness": 20, "contrast": -30, "saturation": 40}
+            assert held(kept) == {
+                "version": 1,
+                "view": {"fit": False, "zoom": 1, "x": IMAGE_W // 2 - pan[0], "y": IMAGE_H // 2 - pan[1]},
+                "nodes": [
+                    {"id": 1, **image, "y": -192},
+                    {"id": 2, **image, "y": -92},
+                    {"id": 3, "kind": "preview", "x": 272, "y": -142, "input": 5},
+                    {"id": 4, "kind": "blend", "x": -118, "y": -152, **blended, "base": 1, "layer": 2},
+                    {"id": 5, "kind": "color", "x": 72, "y": -140, **adjusted_by, "input": 4},
+                ],
+            }, held(kept)
+            # It is laid out for reading, with numbers as they would be written by hand.
+            with open(kept, encoding="utf-8") as file:
+                lines = file.read().split("\n")
+            assert lines == [
+                "{",
+                '  "version": 1,',
+                '  "view": { "fit": false, "zoom": 1, "x": 32, "y": 18 },',
+                '  "nodes": [',
+                '    { "id": 1, "kind": "image", "x": -308, "y": -192 },',
+                '    { "id": 2, "kind": "image", "x": -308, "y": -92 },',
+                '    { "id": 3, "kind": "preview", "x": 272, "y": -142, "input": 5 },',
+                '    { "id": 4, "kind": "blend", "x": -118, "y": -152, "mode": "multiply", "strength": 73,'
+                ' "base": 1, "layer": 2 },',
+                '    { "id": 5, "kind": "color", "x": 72, "y": -140, "brightness": 20, "contrast": -30,'
+                ' "saturation": 40, "input": 4 }',
+                "  ]",
+                "}",
+                "",
+            ], lines
+            win.wait_for(True, "after saving a graph", lambda rows: rows == before)
+            saved = win.capture(palette=True)
+            assert saved[GRAPH_Y:] not in (empty[GRAPH_Y:], changed[GRAPH_Y:]), "the palette shows no file"
+            xdo("key", "ctrl+s")
+            session.quiet("Save with nothing more to save")
+        finally:
+            session.close()
+
+        # Another viewer opens with none of it. Ctrl+O asks which file to open, and puts on
+        # the canvas all that was there when it was saved, where it was, in the same view.
+        session = Session(tmp)
+        try:
+            win = session.win
+            win.wait_for([], "on opening without the graph", nodes_shown)
+            xdo("key", "ctrl+o")
+            session.choose("Open Graph", kept, "opening a graph")
+            session.alone("after opening a graph")
+            win.wait_for(True, "after opening a graph", lambda rows: rows == before)
+            session.titled("first.json", 100, "after opening a graph")
+            win.wait_for(True, "the palette after opening a graph", lambda rows: rows == saved, palette=True)
+
+            # Those are nodes like any others. Clicking the one on top, by a slider where its
+            # knob is, changes nothing; nudging the slider does, which a star in the title
+            # says for as long as the graph is not what the file has.
+            tall = moved(color)
+            win.move(*saturation(tall, 40))
+            xdo("click", 1)
+            win.move(*rest)
+            win.wait_for(True, "after clicking a slider", lambda rows: ringed(rows, tall, track))
+            session.titled("first.json", 100, "after clicking a slider of a graph from a file")
+            xdo("key", "Right")
+            session.titled("*first.json", 100, "after nudging a slider of a graph from a file")
+            win.wait_for((71, False), "after nudging a slider", lambda rows: knob(rows, tall, track))
+            xdo("key", "Left")
+            session.titled("first.json", 100, "after nudging the slider back")
+            xdo("key", "Up")
+            session.titled("*first.json", 100, "after nudging the slider again")
+
+            # Ctrl+S saves that to the graph's file, without asking where, and Save then has
+            # nothing more to do.
+            xdo("key", "Escape", "ctrl+s")
+            session.titled("first.json", 100, "after saving a graph to its file")
+            session.quiet("saving a graph to its file")
+            assert set_to(kept, "color", "saturation") == 42 and held(kept)["view"]["zoom"] == 1, held(kept)
+            win.wait_for(True, "the palette after saving a graph", lambda rows: rows == saved, palette=True)
+
+            # Zooming, which moves the view as well, is no change to the graph: the title has
+            # no star. But the file has the view too, so Save is there to save this one,
+            # until the view is back as the file has it.
+            win.scroll(notch, 1)
+            win.move(*rest)
+            session.titled("first.json", 120, "after zooming a graph from a file")
+            win.wait_for(True, "Save after zooming", lambda rows: rows != saved, palette=True)
+            win.scroll(notch, -1)
+            win.move(*rest)
+            win.wait_for(True, "the palette after zooming back", lambda rows: rows == saved, palette=True)
+            xdo("key", "ctrl+s")
+            session.quiet("Save with the view as it was saved")
+            win.scroll(notch, 1)
+            win.move(*rest)
+            zoomed = win.settled()
+            assert whole(zoomed, ZOOM_STEP), "the graph is not all there after zooming"
+            assert knob(zoomed, moved(color, ZOOM_STEP), track) == (71, False)
+            xdo("key", "ctrl+s")
+            win.wait_for(True, "the palette after saving a view", lambda rows: rows == saved, palette=True)
+            session.titled("first.json", 120, "after saving a view")
+            session.quiet("saving a view")
+            assert set_to(kept, "color", "saturation") == 42 and held(kept)["view"]["zoom"] == 1.2, held(kept)
+            with open(kept, encoding="utf-8") as file:
+                assert '"zoom": 1.2, ' in file.read(), "the zoom is not written as it would be by hand"
+            assert win.settled() == zoomed, "saving a view changed the canvas"
+        finally:
+            session.close()
+
+        # A graph file named along with the image is on the canvas from the start.
+        session = Session(tmp, kept)
+        try:
+            win = session.win
+            tall = moved(color, ZOOM_STEP)
+            win.wait_for(True, "on opening with a graph", lambda rows: rows == zoomed)
+            session.titled("first.json", 120, "on opening with a graph")
+
+            # The Save As button asks where to save even a graph that has a file, which is
+            # then the other one. A name with no ending is given a graph file's, .json.
+            win.move(*command("save as"))
+            xdo("click", 1)
+            session.choose("Save Graph", other[: -len(".json")], "saving a graph to another file")
+            session.alone("after saving a graph to another file")
+            session.titled("second.json", 120, "after saving a graph to another file")
+            assert held(other) == held(kept), "the other file does not hold the same graph"
+
+            # That might be the name of a file that is there, which is replaced only if
+            # the answer is that it should be.
+            win.move(*saturation(tall, 42))
+            xdo("click", 1)
+            xdo("key", "Up")
+            session.titled("*second.json", 120, "after changing a graph saved twice")
+            for key, title in (("Escape", "*second.json"), ("alt+r", "second.json")):
+                win.move(*command("save as"))
+                xdo("click", 1)
+                session.choose("Save Graph", other[: -len(".json")], "saving a graph over a file")
+                session.answer(key, "saving a graph over a file")
+                session.alone(f"after answering {key} to saving a graph over a file")
+                session.titled(title, 120, f"after answering {key}")
+                assert set_to(other, "color", "saturation") == (44 if key == "alt+r" else 42), held(other)
+            assert set_to(kept, "color", "saturation") == 42, "saving to another file changed the first"
+
+            # Opening a graph over one with changes asks first. Escape leaves it be, on the
+            # Open button or with Ctrl+O, and Discard goes on to ask for the file to open.
+            xdo("key", "Up", "Escape")
+            win.move(*rest)
+            session.titled("*second.json", 120, "after changing a graph again")
+            changed = win.settled()
+            win.move(*command("open"))
+            xdo("click", 1)
+            session.answer("Escape", "opening over a changed graph")
+            session.alone("after declining to open over a changed graph")
+            win.move(*rest)
+            assert win.settled() == changed, "declining to open a graph changed the canvas"
+            # The graph that is opened comes with the view it was saved in, whatever the
+            # view is by now.
+            xdo("key", "1")
+            session.titled("*second.json", 100, "before opening over a changed graph")
+            xdo("key", "ctrl+o")
+            session.answer("alt+d", "opening over a changed graph with Ctrl+O")
+            session.choose("Open Graph", kept, "opening over a changed graph")
+            session.alone("after opening over a changed graph")
+            win.wait_for(True, "after opening over a changed graph", lambda rows: rows == zoomed)
+            session.titled("first.json", 120, "after opening over a changed graph")
+            assert set_to(other, "color", "saturation") == 44, "discarded changes were saved"
+
+            # A file that holds no graph is not opened, which a box says, and the graph on
+            # the canvas stays.
+            xdo("key", "ctrl+o")
+            session.choose("Open Graph", IMAGE, "opening an image as a graph")
+            session.answer("Return", "opening an image as a graph")
+            session.alone("after opening an image as a graph")
+            session.titled("first.json", 120, "after opening an image as a graph")
+            assert win.settled() == zoomed, "a file with no graph changed the canvas"
+
+            # Closing the window asks first as well, if the graph has changes. Escape keeps
+            # the window open, and Save saves them to the graph's file before it closes.
+            win.move(*saturation(tall, 42))
+            xdo("click", 1)
+            xdo("key", "Down")
+            session.titled("*first.json", 120, "before closing")
+            cursor.ask_to_close(session.wid)
+            session.answer("Escape", "closing with changes")
+            session.alone("after declining to close")
+            assert session.viewer.poll() is None, "the viewer closed all the same"
+            cursor.ask_to_close(session.wid)
+            session.answer("alt+s", "closing with changes again")
+            assert session.viewer.wait(timeout=5) == 0, "the viewer did not close cleanly"
+            assert set_to(kept, "color", "saturation") == 40, held(kept)
+        finally:
+            session.close()
+
+        # With no changes it closes without asking, whatever has become of the view.
+        session = Session(tmp, kept)
+        try:
+            session.win.wait_for(True, "on opening with a graph again", lambda rows: whole(rows, ZOOM_STEP))
+            xdo("key", "1")
+            session.titled("first.json", 100, "after zooming a graph before closing")
+            cursor.ask_to_close(session.wid)
+            assert session.viewer.wait(timeout=5) == 0, "the viewer did not close cleanly"
+        finally:
+            session.close()
+
+        # The boxes that ask for a file to open, or for one to save a graph that has none
+        # to, start in the folder that a graph was last opened from or saved to, be that by
+        # a viewer before this one, where a name alone is enough for a file. Here that is
+        # the folder a graph was last saved to...
+        apart = os.path.join(tmp, "apart")
+        os.mkdir(apart)
+        third = os.path.join(apart, "third.json")
+        session = Session(tmp, kept)
+        try:
+            xdo("key", "ctrl+shift+s")
+            session.choose("Save Graph", third, "saving a graph to another folder")
+            session.alone("after saving a graph to another folder")
+            session.titled("third.json", 120, "after saving a graph to another folder")
+        finally:
+            session.close()
+        session = Session(tmp)
+        try:
+            xdo("key", "ctrl+o")
+            session.choose("Open Graph", "third.json", "opening a graph from the folder last saved to")
+            session.alone("after opening a graph from the folder last saved to")
+            session.titled("third.json", 120, "after opening a graph from the folder last saved to")
+            # ...which a graph opened from another folder puts an end to...
+            xdo("key", "ctrl+o")
+            session.choose("Open Graph", kept, "opening a graph from the first folder again")
+            session.alone("after opening a graph from the first folder again")
+            session.titled("first.json", 120, "after opening a graph from the first folder again")
+        finally:
+            session.close()
+        # ...and here the folder of the graph that the viewer before was started with.
+        Session(tmp, third).close()
+        session = Session(tmp)
+        try:
+            session.win.drag((ITEM_X + 30, ITEM_Y + 12), (330, 212))
+            session.titled("*Untitled", 100, "with a graph to save to the folder last opened from")
+            xdo("key", "ctrl+s")
+            session.choose("Save Graph", "fourth", "saving a graph to the folder last opened from")
+            session.alone("after saving a graph to the folder last opened from")
+            session.titled("fourth.json", 100, "after saving a graph to the folder last opened from")
+            assert os.path.exists(os.path.join(apart, "fourth.json")), os.listdir(apart)
+            assert not os.path.exists(os.path.join(tmp, "fourth.json")), os.listdir(tmp)
+            xdo("key", "ctrl+o")
+            session.choose("Open Graph", "third.json", "opening a graph from the folder last opened from")
+            session.alone("after opening a graph from the folder last opened from")
+            session.titled("third.json", 120, "after opening a graph from the folder last opened from")
+        finally:
+            session.close()
+        # A folder that has gone since is not looked in: the box starts where it otherwise
+        # would, which for these viewers is the folder they were started in.
+        os.rename(apart, apart + "-moved")
+        session = Session(tmp)
+        try:
+            xdo("key", "ctrl+o")
+            session.choose("Open Graph", "second.json", "opening a graph after its folder has gone")
+            session.alone("after opening a graph after its folder has gone")
+            session.titled("second.json", 120, "after opening a graph after its folder has gone")
+        finally:
+            session.close()
+
+        # A file need not be laid out as the viewer lays one out, so long as it is JSON:
+        # its nodes may have any ids, and it may say more than the viewer has a use for. One
+        # that leaves the view out opens in the view there is.
+        hand = os.path.join(tmp, "hand.graph")
+        with open(hand, "w", encoding="utf-8") as file:
+            file.write(
+                '{"nodes":[{"kind":"preview","id":20,"input":7,"x":3.0e2,"y":-100,"note":"by hand \\u2713"},'
+                '\n{"id":7,"kind":"\\u0069mage","x":-2E2,"y":-100.0,"tags":[null,true,{}]}],"version":1}'
+            )
+        session = Session(tmp, hand)
+        try:
+            win = session.win
+            left, top = (win.w - IMAGE_W) // 2, (win.h - IMAGE_H) // 2
+            source_at, preview_at = (left - 200 - 60, top - 100 - 20), (left + 300 - 60, top - 100 - 20)
+            win.move(*rest)
+            win.wait_for([source_at, preview_at], "on opening a graph written by hand", nodes_shown)
+            assert wire_into(win.settled(), preview_at, 0, inputs=1), "a graph written by hand has no wire"
+            session.titled("hand.graph", 100, "on opening a graph written by hand")
+
+            # Nor need its name end as the viewer ends one, to be opened by name: that one
+            # did not, and nor does this, which is typed into the box that asks for a file.
+            plain, spot = os.path.join(tmp, "hand.txt"), (left - 200 - 60, top + 100 - 20)
+            with open(plain, "w", encoding="utf-8") as file:
+                file.write('{"version": 1, "nodes": [{"id": 1, "kind": "blend", "x": -200, "y": 100}]}')
+            xdo("key", "ctrl+o")
+            session.choose("Open Graph", plain, "opening a graph by another name")
+            session.alone("after opening a graph by another name")
+            win.wait_for([spot], "after opening a graph by another name", nodes_shown)
+            session.titled("hand.txt", 100, "after opening a graph by another name")
+            # It is saved to the file it came from, whatever that is called.
+            win.drag((spot[0] + 60, spot[1] + 12), (spot[0] + 80, spot[1] + 42))
+            session.titled("*hand.txt", 100, "after moving a node of a graph by another name")
+            xdo("key", "ctrl+s")
+            session.titled("hand.txt", 100, "after saving a graph by another name")
+            session.quiet("saving a graph by another name")
+            assert held(plain)["nodes"] == [
+                {"id": 1, "kind": "blend", "x": -180, "y": 130, "mode": "normal", "strength": 50}
+            ], held(plain)
+        finally:
+            session.close()
+
+        # A file that is not JSON is not opened, nor is one that could not have been saved
+        # from the canvas, and the viewer says what is wrong with it.
+        def graph(*nodes):
+            return json.dumps({"version": 1, "nodes": nodes})
+
+        one, two = {"id": 1, "kind": "blend", "x": 0, "y": 0}, {"id": 2, "kind": "blend", "x": 200, "y": 0}
+        eye, color = {"id": 2, "kind": "preview", "x": 0, "y": 0}, {"id": 2, "kind": "color", "x": 0, "y": 0}
+        wrong = [
+            ("", "not JSON, as a graph file is: see line 1"),
+            ("[graph]\nversion=1\nnodes=0\n", "not JSON, as a graph file is: see line 1"),
+            ('{\n  "version": 1,\n  "nodes": [\n    { "id": 1 "kind": "image" }\n  ]\n}\n', "see line 4"),
+            ('{"version": 1, "nodes": [],}', "see line 1"),
+            ('{"version": 1, "nodes": []} 2', "see line 1"),
+            ('{"version": 01, "nodes": []}', "see line 1"),
+            ('{"version": 1, "nodes": [{"id": 1, "kind": "im\\age", "x": 0, "y": 0}]}', "see line 1"),
+            ('{"version": 1, "nodes": [{"id": 1, "kind": "image", "x": 0, "y": NaN}]}', "see line 1"),
+            ("[" * 40 + "]" * 40, "see line 1"),
+            ("[]", "not a graph"),
+            ('{"nodes": []}', "not a graph"),
+            ('{"version": 1, "nodes": {}}', "not a graph"),
+            ('{"version": 2, "nodes": []}', "newer version"),
+            (graph(one, 2), "Number 2 in its list of nodes has no id of its own"),
+            (graph(one, {**eye, "id": 1}), "Number 2 in its list of nodes has no id of its own"),
+            (graph(one, {**eye, "id": 2.5}), "Number 2 in its list of nodes has no id of its own"),
+            (graph(one, {"id": 2, "x": 0, "y": 0}), "node 2 has no kind"),
+            (graph(one, {**eye, "kind": "curves"}), "node 2 has no kind"),
+            (graph(one, {"id": 2, "kind": "preview", "x": 0}), "node 2 has no place"),
+            (graph(one, {**eye, "y": "0"}), "node 2 has no place"),
+            (graph(one, eye).replace('"y": 0}]', '"y": 1e999}]'), "node 2 has no place"),
+            (graph({**one, "mode": "overlay"}, two), "node 1 has no mode"),
+            (graph({**one, "strength": 101}, two), "node 1 has a strength"),
+            (graph({**one, "strength": 50.5}, two), "node 1 has a strength"),
+            (graph(one, {**color, "contrast": -101}), "node 2 has a contrast"),
+            (graph(one, {**color, "contrast": "much"}), "node 2 has a contrast"),
+            (graph({**one, "layer": 3}, two), "node 1 has a wire into its layer from node 3"),
+            (graph({**one, "base": 1}, two), "node 1 has a wire into its base from node 1"),
+            (graph({**one, "base": 2}, {**two, "layer": 1}), "node 2 has a wire into its layer from node 1"),
+            (graph(one, {**eye, "input": 2}), "node 2 has a wire into its input from node 2"),
+            (graph({**one, "base": 2}, eye), "node 1 has a wire into its base from node 2"),
+        ]
+        env = dict(os.environ, GSETTINGS_BACKEND="memory")
+        for text, why in wrong:
+            path = os.path.join(tmp, "wrong.json")
+            with open(path, "w", encoding="utf-8") as file:
+                file.write(text)
+            tried = subprocess.run([VIEWER, IMAGE, path], env=env, capture_output=True, text=True, timeout=10)
+            assert tried.returncode == 1 and why in tried.stderr, (text, tried.returncode, tried.stderr)
+        # Nor is one that is not there.
+        missing = os.path.join(tmp, "third.json")
+        tried = subprocess.run([VIEWER, IMAGE, missing], env=env, capture_output=True, text=True, timeout=10)
+        assert tried.returncode == 1 and "third.json" in tried.stderr, tried.stderr
+
 
 def main():
-    viewer = subprocess.Popen([os.path.join(ROOT, "build", "viewer"), IMAGE])
+    viewer = subprocess.Popen([VIEWER, IMAGE])
     try:
         wid = xdo("search", "--sync", "--onlyvisible", "--name", "still.png").split()[0]
         win = Window(wid)
@@ -2187,6 +2828,7 @@ def main():
     finally:
         viewer.terminate()
         viewer.wait()
+    graph_checks(cursor, source)
     print("ok")
 
 

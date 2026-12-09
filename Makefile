@@ -3,6 +3,7 @@ CFLAGS += -std=c11 -Wall -Wextra -Wno-unused-parameter $(shell pkg-config --cfla
 LDLIBS += $(shell pkg-config --libs gtk+-3.0) -lm
 
 IMAGE ?= fixtures/still.png
+GRAPH ?=
 
 build/viewer: viewer/viewer.c
 	@mkdir -p build
@@ -11,7 +12,7 @@ build/viewer: viewer/viewer.c
 .PHONY: run test clean
 
 run: build/viewer
-	build/viewer $(IMAGE)
+	build/viewer $(IMAGE) $(GRAPH)
 
 test: build/viewer
 	xvfb-run -a -s "-screen 0 1440x800x24" python3 tests/viewer_interaction.py

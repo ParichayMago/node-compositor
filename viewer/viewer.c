@@ -2,7 +2,8 @@
  * nodes that are dragged onto the canvas, where dragging a node moves it and dragging from
  * its output dot to another node's input dot wires the two together. An image node puts
  * out the image, a blend node mixes its two inputs, a colour node adjusts the colours of
- * its input, and the canvas shows whatever is wired into a preview node. */
+ * its input, and the canvas shows whatever is wired into a preview node. The graph that
+ * the nodes and wires make is saved to a file and opened from one again. */
 
 #include <gtk/gtk.h>
 #include <math.h>
@@ -64,6 +65,13 @@
 #define ITEM_X 16       /* where the palette shows the first of its nodes */
 #define ITEM_Y 44
 #define ITEM_GAP 12     /* the space between one of the palette's nodes and the next */
+#define GRAPH_Y 8       /* how far below its nodes the palette's heading for the graph is, */
+#define GRAPH_NAME_Y 28 /* the graph's name, */
+#define COMMAND_Y 52    /* and the first of the buttons for its commands, which are as wide */
+#define COMMAND_H 24    /* as a node, this high... */
+#define COMMAND_GAP 6   /* ...and this far apart */
+#define GRAPH_VERSION 1 /* of the layout of a graph file */
+#define GRAPH_SUFFIX ".json" /* what the name of a graph file ends in, unless told otherwise */
 #define BAND_PIXELS (1 << 18) /* the least of an image that is worth a thread to adjust */
 #define MAX_BANDS 16    /* the most threads that an image is shared out among */
 
@@ -72,15 +80,16 @@ typedef enum { KIND_IMAGE, KIND_BLEND, KIND_COLOUR, KIND_PREVIEW, KINDS } Kind;
 
 static const struct {
     const char *label;
+    const char *name;      /* what a graph file calls it */
     int inputs;            /* how many input dots it has */
     gboolean output;       /* whether it has an output dot */
     int sliders;           /* how many sliders it has */
     int height;
 } kinds[KINDS] = {
-    [KIND_IMAGE] = { "Image", 0, TRUE, 0, NODE_H },
-    [KIND_BLEND] = { "Blend", 2, TRUE, 1, NODE_H },
-    [KIND_COLOUR] = { "Color", 1, TRUE, 3, COLOUR_H },
-    [KIND_PREVIEW] = { "Preview", 1, FALSE, 0, NODE_H },
+    [KIND_IMAGE] = { "Image", "image", 0, TRUE, 0, NODE_H },
+    [KIND_BLEND] = { "Blend", "blend", 2, TRUE, 1, NODE_H },
+    [KIND_COLOUR] = { "Color", "color", 1, TRUE, 3, COLOUR_H },
+    [KIND_PREVIEW] = { "Preview", "preview", 1, FALSE, 0, NODE_H },
 };
 
 /* What a blend node mixes into its first input: its second input as it is, or the two
@@ -88,6 +97,8 @@ static const struct {
 typedef enum { MODE_NORMAL, MODE_MULTIPLY, MODE_SCREEN, MODES } Mode;
 
 static const char *const modes[MODES] = { "Normal", "Multiply", "Screen" };
+/* What a graph file calls them. */
+static const char *const mode_names[MODES] = { "normal", "multiply", "screen" };
 
 /* What a blend node's inputs are, from the top: the image that the other is mixed into,
  * and the one laid on top of it. */
@@ -98,6 +109,13 @@ static const char *const blend_inputs[NODE_INPUTS] = { "Base", "Layer" };
 typedef enum { BRIGHTNESS, CONTRAST, SATURATION, SETTINGS } Setting;
 
 static const char *const settings[SETTINGS] = { "Brightness", "Contrast", "Saturation" };
+/* What a graph file calls them. */
+static const char *const setting_names[SETTINGS] = { "brightness", "contrast", "saturation" };
+
+/* What the palette's buttons do with the graph, from the top one down. */
+typedef enum { COMMAND_OPEN, COMMAND_SAVE, COMMAND_SAVE_AS, COMMANDS } Command;
+
+static const char *const commands[COMMANDS] = { "Open\u2026", "Save", "Save As\u2026" };
 
 typedef struct Node Node;
 struct Node {
@@ -185,7 +203,22 @@ typedef struct {
     double place_dx, place_dy;   /* from that node's top-left corner to the pointer */
     double place_x, place_y;     /* that corner, in canvas coordinates */
     gboolean droppable;          /* the pointer is over the canvas, where letting go leaves it */
+    double open_x, open_y;       /* the image point that the canvas opens with at its centre */
+    char *graph_path;            /* the file that the graph was opened from or last saved to,
+                                  * or NULL while it has none... */
+    char *saved;                 /* ...what the graph was then, as a file holds it... */
+    gboolean modified;           /* ...whether it has changed since... */
+    char *saved_view;            /* ...what the view was then, or NULL until the canvas has
+                                  * shown the one that the graph was opened with... */
+    gboolean savable;            /* ...and whether there is anything for Save to save: such
+                                  * a change, or once it has a file a view other than that */
+    char *folder;                /* the folder that a graph was last opened from or saved to,
+                                  * in this run or one before it, or NULL if none ever was */
+    int command_hover;           /* the palette's button under the pointer, or -1... */
+    int command_pressed;         /* ...and the one that was pressed and not yet let go, or -1 */
 } Viewer;
+
+static void graph_changed(Viewer *v);
 
 /* Widget units per image pixel. Widget units are larger than device pixels on HiDPI screens. */
 static double view_scale(Viewer *v)
@@ -803,6 +836,7 @@ static void node_changed(Viewer *v, Node *node)
 {
     outdate(v, node);
     update_shown(v);
+    graph_changed(v);
 }
 
 /* Put the slider that is held where the pointer is along it. */
@@ -891,6 +925,29 @@ static void carry_node(Viewer *v)
     set_node_corner(v, v->drag_node, CLAMP(v->ptr_x, 0, v->view_w - 1) - v->node_dx,
                     CLAMP(v->ptr_y, 0, v->view_h - 1) - v->node_dy);
     gtk_widget_queue_draw(v->area);
+    graph_changed(v);
+}
+
+/* What the graph is called: its file, or Untitled while it has none, after a star while
+ * it has changes that no file has. */
+static char *graph_label(Viewer *v)
+{
+    char *name = v->graph_path ? g_filename_display_basename(v->graph_path) : g_strdup("Untitled");
+    char *label = g_strconcat(v->modified ? "*" : "", name, NULL);
+    g_free(name);
+    return label;
+}
+
+/* The window is named for the graph, once there is one to speak of, the image and the zoom. */
+static void update_title(Viewer *v)
+{
+    char *label = graph_label(v);
+    char *title = v->graph_path || v->modified
+                      ? g_strdup_printf("%s — %s — %.0f%%", label, v->name, v->zoom * 100)
+                      : g_strdup_printf("%s — %.0f%%", v->name, v->zoom * 100);
+    gtk_window_set_title(GTK_WINDOW(v->window), title);
+    g_free(title);
+    g_free(label);
 }
 
 static void view_changed(Viewer *v)
@@ -911,10 +968,8 @@ static void view_changed(Viewer *v)
         v->grab_y = (v->ptr_y - v->oy) / s;
     }
     update_lit(v);
-
-    char *title = g_strdup_printf("%s — %.0f%%", v->name, v->zoom * 100);
-    gtk_window_set_title(GTK_WINDOW(v->window), title);
-    g_free(title);
+    update_title(v);
+    graph_changed(v);
     gtk_widget_queue_draw(v->area);
 }
 
@@ -931,6 +986,18 @@ static void fit(Viewer *v)
 {
     v->fitted = TRUE;
     centre(v, fit_zoom(v));
+}
+
+/* Show the image at some zoom, or as near to it as the zoom goes, with one of its points
+ * at the centre of the canvas. */
+static void show_at(Viewer *v, double zoom, double x, double y)
+{
+    v->zoom = clamp_zoom(v, zoom);
+    double s = view_scale(v);
+    v->ox = v->view_w / 2.0 - x * s;
+    v->oy = v->view_h / 2.0 - y * s;
+    v->fitted = FALSE;
+    view_changed(v);
 }
 
 /* Change the zoom while keeping the image point at widget position (x, y) in place. */
@@ -1349,6 +1416,7 @@ static void add_node(Viewer *v, Kind kind, double x, double y)
     node->strength = STRENGTH;
     set_node_corner(v, node, x, y);
     g_ptr_array_add(v->nodes, node);
+    graph_changed(v);
 }
 
 /* Put a node on top of the others, which among preview nodes makes it the one that shows. */
@@ -1360,6 +1428,7 @@ static void raise_node(Viewer *v, Node *node)
     g_ptr_array_add(v->nodes, node);
     if (node->kind == KIND_PREVIEW)
         update_shown(v);
+    graph_changed(v);
 }
 
 static void free_node(gpointer data)
@@ -1393,6 +1462,7 @@ static void remove_node(Viewer *v, Node *node)
         v->hot.node = NULL;
     g_ptr_array_remove(v->nodes, node);
     update_shown(v);
+    graph_changed(v);
     /* A node that goes while it is being moved leaves the button with nothing to do. */
     if (dragged)
         end_drag(v);
@@ -1486,7 +1556,9 @@ static void on_size_allocate(GtkWidget *area, GtkAllocation *alloc, Viewer *v)
     if (v->fitted) {
         fit(v);
     } else if (old_w == 0) {
-        centre(v, 1); /* opening view: actual size */
+        /* The opening view: actual size about the image's centre, or what a graph that
+         * was opened along with the image had. */
+        show_at(v, v->zoom, v->open_x, v->open_y);
     } else {
         /* Keep whatever is at the centre of the window at the centre. */
         v->ox += (v->view_w - old_w) / 2.0;
@@ -1722,11 +1794,33 @@ static int item_at(double x, double y)
     return -1;
 }
 
-/* The palette's nodes show an open hand, which closes for as long as a node is carried. */
+/* How far down the palette the button for one of the graph's commands is: they are one
+ * below another, under the nodes. */
+static double command_y(int command)
+{
+    return item_y(KINDS) + COMMAND_Y + command * (COMMAND_H + COMMAND_GAP);
+}
+
+/* The command whose button the palette has at (x, y), or -1. Save has no button to press
+ * while it has nothing to save. */
+static int command_at(Viewer *v, double x, double y)
+{
+    for (int command = 0; command < COMMANDS; command++)
+        if (x >= ITEM_X && x < ITEM_X + NODE_W && y >= command_y(command) &&
+            y < command_y(command) + COMMAND_H)
+            return command == COMMAND_SAVE && !v->savable ? -1 : command;
+    return -1;
+}
+
+/* The palette's nodes show an open hand, which closes for as long as a node is carried,
+ * and its buttons a pointing hand. */
 static void palette_changed(Viewer *v)
 {
     GdkWindow *win = gtk_widget_get_window(v->palette);
-    GdkCursor *cursor = v->placing ? v->fist : v->item_hover >= 0 ? v->hand : NULL;
+    GdkCursor *cursor = v->placing                                            ? v->fist
+                        : v->item_hover >= 0                                  ? v->hand
+                        : v->command_hover >= 0 || v->command_pressed >= 0 ? v->point
+                                                                              : NULL;
     if (win && cursor != v->palette_cursor) {
         gdk_window_set_cursor(win, cursor);
         v->palette_cursor = cursor;
@@ -1757,6 +1851,732 @@ static void end_placing(Viewer *v)
     gtk_widget_queue_draw(v->area);
 }
 
+/* What a graph file calls one of the inputs of a node of some kind. */
+static const char *input_name(Kind kind, int port)
+{
+    static const char *const names[NODE_INPUTS] = { "base", "layer" };
+    return kinds[kind].inputs > 1 ? names[port] : "input";
+}
+
+/* The point of the image that is at the centre of the canvas. */
+static void view_centre(Viewer *v, double *x, double *y)
+{
+    double s = view_scale(v);
+    *x = (v->view_w / 2.0 - v->ox) / s;
+    *y = (v->view_h / 2.0 - v->oy) / s;
+}
+
+/* The view in a few words, for the caller to free, which are the same for views that show
+ * the same: fitted, whatever zoom that takes, or else its zoom and the point of the image
+ * at the centre of the canvas, each to the nearest millionth. */
+static char *view_text(Viewer *v)
+{
+    double x, y;
+    view_centre(v, &x, &y);
+    if (v->fitted)
+        return g_strdup("fit");
+    return g_strdup_printf("%" G_GINT64_FORMAT " %" G_GINT64_FORMAT " %" G_GINT64_FORMAT,
+                           (gint64)round(v->zoom * 1e6), (gint64)round(x * 1e6),
+                           (gint64)round(y * 1e6));
+}
+
+/* Add a number to a text as JSON has it and a reader would write it: a whole number in
+ * full, and any other in as few figures as say exactly what it is. */
+static void put_number(GString *text, double number)
+{
+    char figures[G_ASCII_DTOSTR_BUF_SIZE];
+    if (number == floor(number) && fabs(number) < 1e15) {
+        g_string_append_printf(text, "%" G_GINT64_FORMAT, (gint64)number);
+        return;
+    }
+    for (int digits = 1; digits <= 17; digits++) {
+        char format[8];
+        g_snprintf(format, sizeof format, "%%.%dg", digits);
+        g_ascii_formatd(figures, sizeof figures, format, number);
+        if (g_ascii_strtod(figures, NULL) == number)
+            break;
+    }
+    g_string_append(text, figures);
+}
+
+/* The graph as a file holds it, for the caller to free, which is JSON laid out for
+ * reading: a line for each node, from the bottom one up. A node has an id, which is its
+ * number counting from 1, its kind, where its centre is on the image and what it is set
+ * to, and names the node that is wired into each of its inputs by that node's id. The view
+ * goes in as well if it is asked for: nodes keep their size at every zoom, so it takes the
+ * same view to show them laid out as they were. */
+static char *graph_text(Viewer *v, gboolean with_view)
+{
+    GString *text = g_string_new(NULL);
+    g_string_append_printf(text, "{\n  \"version\": %d,\n", GRAPH_VERSION);
+    if (with_view) {
+        double x, y;
+        view_centre(v, &x, &y);
+        g_string_append_printf(text, "  \"view\": { \"fit\": %s, \"zoom\": ",
+                               v->fitted ? "true" : "false");
+        put_number(text, v->zoom);
+        g_string_append(text, ", \"x\": ");
+        put_number(text, x);
+        g_string_append(text, ", \"y\": ");
+        put_number(text, y);
+        g_string_append(text, " },\n");
+    }
+    g_string_append(text, "  \"nodes\": [");
+    for (guint i = 0; i < v->nodes->len; i++) {
+        Node *node = g_ptr_array_index(v->nodes, i);
+        g_string_append_printf(text, "%s\n    { \"id\": %u, \"kind\": \"%s\", \"x\": ",
+                               i ? "," : "", i + 1, kinds[node->kind].name);
+        put_number(text, node->x);
+        g_string_append(text, ", \"y\": ");
+        put_number(text, node->y);
+        if (node->kind == KIND_BLEND)
+            g_string_append_printf(text, ", \"mode\": \"%s\", \"strength\": %d",
+                                   mode_names[node->mode], node->strength);
+        for (int j = 0; node->kind == KIND_COLOUR && j < SETTINGS; j++)
+            g_string_append_printf(text, ", \"%s\": %d", setting_names[j], node->setting[j]);
+        for (int port = 0; port < kinds[node->kind].inputs; port++) {
+            guint from;
+            const char *input = input_name(node->kind, port);
+            if (node->in[port] && g_ptr_array_find(v->nodes, node->in[port], &from))
+                g_string_append_printf(text, ", \"%s\": %u", input, from + 1);
+        }
+        g_string_append(text, " }");
+    }
+    g_string_append(text, v->nodes->len ? "\n  ]\n}\n" : "]\n}\n");
+    return g_string_free(text, FALSE);
+}
+
+/* For after a change to anything that a graph file holds. Whether the graph is still as
+ * it was last saved or opened shows in its name. Whether the view is too does not, and
+ * nothing asks about it, but Save is there to save either. */
+static void graph_changed(Viewer *v)
+{
+    char *text = graph_text(v, FALSE), *view = view_text(v);
+    gboolean modified = strcmp(text, v->saved) != 0;
+    if (!v->saved_view && v->view_w)
+        v->saved_view = g_strdup(view);
+    gboolean viewed = v->graph_path && v->saved_view && strcmp(view, v->saved_view) != 0;
+    g_free(text);
+    g_free(view);
+    if (modified != v->modified || (modified || viewed) != v->savable) {
+        v->modified = modified;
+        v->savable = modified || viewed;
+        update_title(v);
+        palette_changed(v);
+    }
+}
+
+/* The file that keeps, from one run to the next, which folder a graph was last opened
+ * from or saved to. Its name is the caller's to free. */
+static char *folder_file(void)
+{
+    return g_build_filename(g_get_user_state_dir(), "node-compositor", "graph-folder", NULL);
+}
+
+/* Take a folder to be the one that a graph was last opened from or saved to, which is
+ * where the next one is looked for. If it cannot be kept for the next run, that run does
+ * without. */
+static void remember_folder(Viewer *v, const char *folder)
+{
+    if (!g_strcmp0(folder, v->folder))
+        return;
+    g_free(v->folder);
+    v->folder = g_strdup(folder);
+    char *file = folder_file(), *within = g_path_get_dirname(file);
+    if (g_mkdir_with_parents(within, 0700) == 0)
+        g_file_set_contents(file, folder, -1, NULL);
+    g_free(within);
+    g_free(file);
+}
+
+/* The graph is now what a file holds: the one it was saved to or opened from. The view is
+ * what the file holds as well if it was saved to it, and if it was opened from it will
+ * be once the canvas shows that one. */
+static void graph_kept(Viewer *v, const char *path, gboolean saved)
+{
+    char *kept = g_canonicalize_filename(path, NULL), *folder = g_path_get_dirname(kept);
+    remember_folder(v, folder);
+    g_free(folder);
+    g_free(v->graph_path);
+    v->graph_path = kept;
+    g_free(v->saved);
+    v->saved = graph_text(v, FALSE);
+    g_free(v->saved_view);
+    v->saved_view = saved ? view_text(v) : NULL;
+    v->modified = v->savable = FALSE;
+    update_title(v);
+    palette_changed(v);
+}
+
+/* A value in a JSON text. */
+typedef struct {
+    enum { JSON_NULL, JSON_BOOLEAN, JSON_NUMBER, JSON_STRING, JSON_ARRAY, JSON_OBJECT } type;
+    char *name;        /* what the value is called, if it is a member of an object */
+    double number;     /* what a number is, or whether a boolean is true */
+    char *string;      /* what a string says */
+    GPtrArray *values; /* what an array holds, or the members of an object, in order */
+} Json;
+
+static void json_free(gpointer data)
+{
+    Json *json = data;
+    if (!json)
+        return;
+    g_free(json->name);
+    g_free(json->string);
+    g_clear_pointer(&json->values, g_ptr_array_unref);
+    g_free(json);
+}
+
+static void json_space(const char **at)
+{
+    while (**at == ' ' || **at == '\t' || **at == '\n' || **at == '\r')
+        ++*at;
+}
+
+/* Read the four figures of a \u in a JSON string, which *at then follows. */
+static gboolean json_code(const char **at, gunichar *code)
+{
+    *code = 0;
+    for (int i = 0; i < 4; i++, ++*at) {
+        if (!g_ascii_isxdigit(**at))
+            return FALSE;
+        *code = *code * 16 + g_ascii_xdigit_value(**at);
+    }
+    return TRUE;
+}
+
+/* What the JSON string that opens at *at says, for the caller to free, which *at then
+ * follows. NULL if it is not one, or says what a C string cannot. */
+static char *json_string(const char **at)
+{
+    static const char escapes[] = "\"\"\\\\//b\bf\fn\nr\rt\t"; /* each before what it stands for */
+    GString *string = g_string_new(NULL);
+    const char *p = *at + 1;
+    gboolean sound = TRUE;
+    while (sound && (guchar)*p >= ' ' && *p != '"') {
+        if (*p != '\\') {
+            g_string_append_c(string, *p++);
+            continue;
+        }
+        const char *escape = p[1] ? strchr(escapes, p[1]) : NULL;
+        gunichar code = 0, low = 0;
+        p += p[1] ? 2 : 1;
+        if (escape && (escape - escapes) % 2 == 0) {
+            g_string_append_c(string, escape[1]);
+        } else if (p[-1] == 'u' && json_code(&p, &code)) {
+            /* A character past the first 65536 comes as two halves, one after the other. */
+            gboolean half = code >= 0xd800 && code < 0xdc00 && p[0] == '\\' && p[1] == 'u';
+            if (half && (p += 2, json_code(&p, &low)) && low >= 0xdc00 && low < 0xe000)
+                code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+            sound = code && (code < 0xd800 || code >= 0xe000);
+            if (sound)
+                g_string_append_unichar(string, code);
+        } else {
+            sound = FALSE;
+        }
+    }
+    sound = sound && *p == '"';
+    *at = p + sound;
+    return g_string_free(string, !sound);
+}
+
+/* The value that a JSON text has at *at, which *at then follows, or NULL if it has none
+ * there, when *at is as far as the text is sound. The caller frees it. Values go inside
+ * one another no further than a depth that is more than any graph file needs. */
+static Json *json_value(const char **at, int depth)
+{
+    Json *json = g_new0(Json, 1);
+    gboolean sound = FALSE;
+    const char *p = *at;
+    json_space(&p);
+    if ((*p == '{' || *p == '[') && depth < 16) {
+        gboolean object = *p++ == '{';
+        char shut = object ? '}' : ']';
+        json->type = object ? JSON_OBJECT : JSON_ARRAY;
+        json->values = g_ptr_array_new_with_free_func(json_free);
+        json_space(&p);
+        if (*p == shut) {
+            p++;
+            sound = TRUE;
+        }
+        while (!sound) {
+            char *name = NULL;
+            json_space(&p);
+            if (object && (*p != '"' || !(name = json_string(&p))))
+                break;
+            json_space(&p);
+            if (object && *p++ != ':') {
+                p--;
+                g_free(name);
+                break;
+            }
+            Json *value = json_value(&p, depth + 1);
+            if (!value) {
+                g_free(name);
+                break;
+            }
+            value->name = name;
+            g_ptr_array_add(json->values, value);
+            json_space(&p);
+            if (*p == shut)
+                sound = TRUE;
+            else if (*p != ',')
+                break;
+            p++;
+        }
+    } else if (*p == '"') {
+        json->type = JSON_STRING;
+        json->string = json_string(&p);
+        sound = json->string != NULL;
+    } else if (g_str_has_prefix(p, "true") || g_str_has_prefix(p, "false")) {
+        json->type = JSON_BOOLEAN;
+        json->number = *p == 't';
+        p += *p == 't' ? 4 : 5;
+        sound = TRUE;
+    } else if (g_str_has_prefix(p, "null")) {
+        p += 4;
+        sound = TRUE;
+    } else {
+        /* A number: a whole part with no needless noughts, then perhaps a fraction, then
+         * perhaps a power of ten. */
+        const char *from = p;
+        p += *p == '-';
+        sound = g_ascii_isdigit(*p);
+        if (*p == '0')
+            p++;
+        else
+            while (g_ascii_isdigit(*p))
+                p++;
+        if (sound && *p == '.') {
+            sound = g_ascii_isdigit(*++p);
+            while (g_ascii_isdigit(*p))
+                p++;
+        }
+        if (sound && (*p == 'e' || *p == 'E')) {
+            p += p[1] == '+' || p[1] == '-' ? 2 : 1;
+            sound = g_ascii_isdigit(*p);
+            while (g_ascii_isdigit(*p))
+                p++;
+        }
+        char *figures = g_strndup(from, p - from);
+        json->type = JSON_NUMBER;
+        json->number = g_ascii_strtod(figures, NULL);
+        g_free(figures);
+    }
+    *at = p;
+    if (!sound)
+        g_clear_pointer(&json, json_free);
+    return json;
+}
+
+/* The member of a JSON object that goes by a name, or NULL if it has none, or is no
+ * object. */
+static const Json *json_member(const Json *object, const char *name)
+{
+    for (guint i = 0; object && object->type == JSON_OBJECT && i < object->values->len; i++) {
+        const Json *member = g_ptr_array_index(object->values, i);
+        if (!strcmp(member->name, name))
+            return member;
+    }
+    return NULL;
+}
+
+/* The JSON value that a text of some length is, for the caller to free, or NULL if it is
+ * not one and nothing more. */
+static Json *json_parse(const char *text, gsize length, GError **error)
+{
+    const char *at = text;
+    Json *json = g_utf8_validate(text, length, NULL) ? json_value(&at, 0) : NULL;
+    if (json)
+        json_space(&at);
+    if (json && at == text + length)
+        return json;
+    int line = 1;
+    for (const char *p = text; p < at; p++)
+        line += *p == '\n';
+    g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                "It is not JSON, as a graph file is: see line %d.", line);
+    json_free(json);
+    return NULL;
+}
+
+/* Read the whole number that a graph file gives one of the things about a node, if it
+ * gives one, which leaves the number as it was if not. FALSE if what it gives is not a
+ * whole number from the least to the most there can be. */
+static gboolean read_integer(const Json *given, const char *label, const char *key, int least,
+                             int most, int *value, GError **error)
+{
+    const Json *found = json_member(given, key);
+    if (!found)
+        return TRUE;
+    if (found->type != JSON_NUMBER || found->number != floor(found->number) ||
+        found->number < least || found->number > most) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                    "Its %s has a %s that is not a whole number from %d to %d.", label, key,
+                    least, most);
+        return FALSE;
+    }
+    *value = found->number;
+    return TRUE;
+}
+
+/* Read all of a node but its wires from what a graph file has for it. A blend node that
+ * is given no mode or strength, or a colour node no setting, has those of a new one.
+ * FALSE if the file does not say what the node is or where, or says anything that a node
+ * cannot be. */
+static gboolean read_node(const Json *given, const char *label, Node *node, GError **error)
+{
+    const Json *kind = json_member(given, "kind"), *mode = json_member(given, "mode");
+    const Json *x = json_member(given, "x"), *y = json_member(given, "y");
+    int known = 0, moded = 0;
+    while (known < KINDS &&
+           (!kind || kind->type != JSON_STRING || strcmp(kind->string, kinds[known].name)))
+        known++;
+    while (known == KIND_BLEND && mode && moded < MODES &&
+           (mode->type != JSON_STRING || strcmp(mode->string, mode_names[moded])))
+        moded++;
+    gboolean placed = x && y && x->type == JSON_NUMBER && y->type == JSON_NUMBER &&
+                      isfinite(x->number) && isfinite(y->number);
+
+    const char *lack = known == KINDS ? "kind" : moded == MODES ? "mode" : !placed ? "place" : NULL;
+    if (lack) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                    "Its %s has no %s that the viewer knows.", label, lack);
+        return FALSE;
+    }
+    node->kind = known;
+    node->mode = moded;
+    node->x = x->number;
+    node->y = y->number;
+    node->strength = STRENGTH;
+    if (known == KIND_BLEND &&
+        !read_integer(given, label, "strength", 0, 100, &node->strength, error))
+        return FALSE;
+    for (int i = 0; known == KIND_COLOUR && i < SETTINGS; i++)
+        if (!read_integer(given, label, setting_names[i], -SETTING_MAX, SETTING_MAX,
+                          &node->setting[i], error))
+            return FALSE;
+    return TRUE;
+}
+
+/* The nodes that a graph file holds, wired together, or NULL if it does not hold a graph
+ * that the canvas could have: one whose nodes each have an id of their own, and whose
+ * wires each go from a node with an output into an input of another, and never round in
+ * a circle. */
+static GPtrArray *read_graph(const Json *file, GError **error)
+{
+    const Json *version = json_member(file, "version"), *list = json_member(file, "nodes");
+    if (!version || version->type != JSON_NUMBER || version->number < 1 ||
+        version->number != floor(version->number) || !list || list->type != JSON_ARRAY) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                    "It is not a graph that the viewer saved.");
+        return NULL;
+    }
+    if (version->number > GRAPH_VERSION) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                    "It was saved by a newer version of the viewer.");
+        return NULL;
+    }
+
+    guint count = list->values->len;
+    GPtrArray *nodes = g_ptr_array_new_with_free_func(free_node);
+    int *ids = g_new0(int, count);
+    char label[32];
+    gboolean sound = TRUE;
+    for (guint i = 0; sound && i < count; i++) {
+        const Json *given = g_ptr_array_index(list->values, i);
+        Node *node = g_new0(Node, 1);
+        g_ptr_array_add(nodes, node);
+        gboolean own = read_integer(given, "", "id", 1, G_MAXINT, &ids[i], NULL) && ids[i];
+        for (guint j = 0; own && j < i; j++)
+            own = ids[j] != ids[i];
+        if (!own) {
+            g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                        "Number %u in its list of nodes has no id of its own, which is a "
+                        "whole number from 1 up.", i + 1);
+            sound = FALSE;
+            continue;
+        }
+        g_snprintf(label, sizeof label, "node %d", ids[i]);
+        sound = read_node(given, label, node, error);
+    }
+    for (guint i = 0; sound && i < count; i++) {
+        const Json *given = g_ptr_array_index(list->values, i);
+        Node *node = g_ptr_array_index(nodes, i);
+        g_snprintf(label, sizeof label, "node %d", ids[i]);
+        for (int port = 0; sound && port < kinds[node->kind].inputs; port++) {
+            const char *input = input_name(node->kind, port);
+            Node *source = NULL;
+            int from = 0;
+            sound = read_integer(given, label, input, 1, G_MAXINT, &from, error);
+            for (guint j = 0; from && j < count; j++)
+                if (ids[j] == from)
+                    source = g_ptr_array_index(nodes, j);
+            if (!sound || !from)
+                continue;
+            if (source && kinds[source->kind].output && !feeds(node, source)) {
+                node->in[port] = source;
+                continue;
+            }
+            g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                        "Its %s has a wire into its %s from node %d, which is not there or "
+                        "cannot feed it.", label, input, from);
+            sound = FALSE;
+        }
+    }
+    g_free(ids);
+    if (!sound)
+        g_clear_pointer(&nodes, g_ptr_array_unref);
+    return nodes;
+}
+
+/* Show the view that a graph file holds, if it holds one: now, or when the canvas opens
+ * if it has yet to. */
+static void read_view(Viewer *v, const Json *file)
+{
+    const Json *view = json_member(file, "view"), *fitted = json_member(view, "fit");
+    const Json *zoom = json_member(view, "zoom");
+    const Json *x = json_member(view, "x"), *y = json_member(view, "y");
+    gboolean held = zoom && x && y && zoom->type == JSON_NUMBER && x->type == JSON_NUMBER &&
+                    y->type == JSON_NUMBER && isfinite(zoom->number) && zoom->number > 0 &&
+                    isfinite(x->number) && isfinite(y->number);
+    if (fitted && fitted->type == JSON_BOOLEAN && fitted->number) {
+        v->fitted = TRUE;
+        if (v->view_w)
+            fit(v);
+    } else if (held && v->view_w) {
+        show_at(v, zoom->number, x->number, y->number);
+    } else if (held) {
+        v->fitted = FALSE;
+        v->zoom = zoom->number;
+        v->open_x = x->number;
+        v->open_y = y->number;
+    }
+}
+
+/* Put the graph that a file holds on the canvas in place of the one that is there, with
+ * nothing picked. FALSE if the file cannot be read or does not hold one, which leaves the
+ * canvas as it is. Nothing may be under way that has a node in hand. */
+static gboolean open_graph(Viewer *v, const char *path, GError **error)
+{
+    char *text = NULL;
+    gsize length;
+    Json *file = NULL;
+    GPtrArray *nodes = NULL;
+    if (g_file_get_contents(path, &text, &length, error))
+        file = json_parse(text, length, error);
+    if (file)
+        nodes = read_graph(file, error);
+    if (nodes) {
+        v->picked = v->hot = (Wire){ NULL, 0 };
+        v->picked_node = v->keyed = v->typing = v->menu = v->lit = NULL;
+        g_ptr_array_unref(v->nodes);
+        v->nodes = nodes;
+        graph_kept(v, path, FALSE);
+        update_shown(v);
+        read_view(v, file);
+        graph_changed(v);
+        update_lit(v);
+    }
+    json_free(file);
+    g_free(text);
+    return nodes != NULL;
+}
+
+/* Show a box of buttons over the window until one of them is pressed, and say which. */
+static int answer(GtkWidget *dialog)
+{
+    int response = gtk_dialog_run(GTK_DIALOG(dialog));
+    gtk_widget_destroy(dialog);
+    return response;
+}
+
+/* Tell the user that a file could not be opened, or saved to, and why not. */
+static void report(Viewer *v, gboolean saving, const char *path, const GError *error)
+{
+    char *name = g_filename_display_basename(path);
+    GtkWidget *dialog = gtk_message_dialog_new(
+        GTK_WINDOW(v->window), GTK_DIALOG_MODAL, GTK_MESSAGE_ERROR, GTK_BUTTONS_CLOSE,
+        saving ? "Could not save \u201c%s\u201d" : "Could not open \u201c%s\u201d", name);
+    gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dialog), "%s", error->message);
+    g_free(name);
+    answer(dialog);
+}
+
+/* Ask which file to open a graph from, or to save it to. The answer is the caller's to
+ * free, and NULL for none. A name to save to that is given no ending gets a graph file's,
+ * so that it shows among the graphs there are to open. A file of any name can be opened:
+ * the ending only says which files to show first. */
+static char *choose_file(Viewer *v, gboolean saving)
+{
+    GtkFileChooserNative *native = gtk_file_chooser_native_new(
+        saving ? "Save Graph" : "Open Graph", GTK_WINDOW(v->window),
+        saving ? GTK_FILE_CHOOSER_ACTION_SAVE : GTK_FILE_CHOOSER_ACTION_OPEN,
+        saving ? "_Save" : "_Open", "_Cancel");
+    GtkFileChooser *chooser = GTK_FILE_CHOOSER(native);
+    GtkFileFilter *graphs = gtk_file_filter_new(), *all = gtk_file_filter_new();
+    gtk_file_filter_set_name(graphs, "Graphs");
+    gtk_file_filter_add_pattern(graphs, "*" GRAPH_SUFFIX);
+    gtk_file_chooser_add_filter(chooser, graphs);
+    gtk_file_filter_set_name(all, "All files");
+    gtk_file_filter_add_pattern(all, "*");
+    gtk_file_chooser_add_filter(chooser, all);
+    gtk_file_chooser_set_do_overwrite_confirmation(chooser, TRUE);
+    /* A graph is saved by the name it has, if it has one. One with none is saved, and one
+     * to open is looked for, where the last one was opened or saved, if that folder is
+     * still there. */
+    if (v->graph_path && saving)
+        gtk_file_chooser_set_filename(chooser, v->graph_path);
+    else if (v->folder && g_file_test(v->folder, G_FILE_TEST_IS_DIR))
+        gtk_file_chooser_set_current_folder(chooser, v->folder);
+    if (!v->graph_path && saving)
+        gtk_file_chooser_set_current_name(chooser, "untitled" GRAPH_SUFFIX);
+
+    char *path = NULL;
+    if (gtk_native_dialog_run(GTK_NATIVE_DIALOG(native)) == GTK_RESPONSE_ACCEPT)
+        path = gtk_file_chooser_get_filename(chooser);
+    g_object_unref(native);
+
+    char *name = path ? g_path_get_basename(path) : NULL;
+    if (saving && name && !strchr(name, '.')) {
+        /* The chooser asked about replacing a file of the name it was given, and not of
+         * this one. */
+        char *ended = g_strconcat(path, GRAPH_SUFFIX, NULL);
+        g_free(path);
+        path = ended;
+        if (g_file_test(path, G_FILE_TEST_EXISTS)) {
+            GtkWidget *dialog = gtk_message_dialog_new(
+                GTK_WINDOW(v->window), GTK_DIALOG_MODAL, GTK_MESSAGE_QUESTION, GTK_BUTTONS_NONE,
+                "A file named \u201c%s%s\u201d already exists. Do you want to replace it?", name,
+                GRAPH_SUFFIX);
+            gtk_dialog_add_buttons(GTK_DIALOG(dialog), "_Cancel", GTK_RESPONSE_CANCEL, "_Replace",
+                                   GTK_RESPONSE_ACCEPT, NULL);
+            if (answer(dialog) != GTK_RESPONSE_ACCEPT)
+                g_clear_pointer(&path, g_free);
+        }
+    }
+    g_free(name);
+    return path;
+}
+
+/* Save the graph to its file, or to one that the user is asked for if it has none or
+ * another is wanted. FALSE if it is not saved, of which the user knows. */
+static gboolean save_graph(Viewer *v, gboolean elsewhere)
+{
+    char *path = elsewhere || !v->graph_path ? choose_file(v, TRUE) : g_strdup(v->graph_path);
+    if (!path)
+        return FALSE;
+    char *text = graph_text(v, TRUE);
+    GError *error = NULL;
+    /* The file is whole at every moment: the old one until the new one is all there. */
+    gboolean saved = g_file_set_contents(path, text, -1, &error);
+    if (saved) {
+        graph_kept(v, path, TRUE);
+    } else {
+        report(v, TRUE, path, error);
+        g_error_free(error);
+    }
+    g_free(text);
+    g_free(path);
+    return saved;
+}
+
+/* Whether the graph can go, to make way for another or as the window closes: it has no
+ * changes that would be lost, or the user says either to save them, and they are, or to
+ * let them go. */
+static gboolean may_discard(Viewer *v, gboolean closing)
+{
+    if (!v->modified)
+        return TRUE;
+    GtkWidget *dialog = gtk_message_dialog_new(
+        GTK_WINDOW(v->window), GTK_DIALOG_MODAL, GTK_MESSAGE_QUESTION, GTK_BUTTONS_NONE,
+        closing ? "Save changes to the graph before closing?"
+                : "Save changes to the graph before opening another?");
+    gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dialog),
+                                             "Changes that are not saved will be lost.");
+    gtk_dialog_add_buttons(GTK_DIALOG(dialog), "_Discard", GTK_RESPONSE_REJECT, "_Cancel",
+                           GTK_RESPONSE_CANCEL, "_Save", GTK_RESPONSE_ACCEPT, NULL);
+    gtk_dialog_set_default_response(GTK_DIALOG(dialog), GTK_RESPONSE_ACCEPT);
+    int response = answer(dialog);
+    if (response == GTK_RESPONSE_ACCEPT)
+        return save_graph(v, FALSE);
+    return response == GTK_RESPONSE_REJECT;
+}
+
+/* Leave nothing under way, as a press somewhere else would: a strength that was being
+ * typed is kept, the open menu shuts, a node that was being carried out of the palette
+ * goes back, and whatever a held button was moving stays where it has got to. */
+static void settle(Viewer *v)
+{
+    stop_typing(v, TRUE);
+    v->menu = NULL;
+    v->command_pressed = -1;
+    end_placing(v);
+    if (v->drag_button)
+        end_drag(v);
+    gtk_widget_queue_draw(v->area);
+}
+
+/* Do what one of the palette's buttons is for, which a key does as well: open a graph
+ * from a file in place of this one, save this one to its file if there is anything to
+ * save, or save it to another file. */
+static void run_command(Viewer *v, Command command)
+{
+    settle(v);
+    if (command == COMMAND_SAVE && v->savable) {
+        save_graph(v, FALSE);
+    } else if (command == COMMAND_SAVE_AS) {
+        save_graph(v, TRUE);
+    } else if (command == COMMAND_OPEN && may_discard(v, FALSE)) {
+        char *path = choose_file(v, FALSE);
+        GError *error = NULL;
+        if (path && !open_graph(v, path, &error)) {
+            report(v, FALSE, path, error);
+            g_error_free(error);
+        }
+        g_free(path);
+    }
+}
+
+static gboolean on_delete(GtkWidget *window, GdkEvent *e, Viewer *v)
+{
+    settle(v);
+    return !may_discard(v, TRUE);
+}
+
+/* The button for one of the graph's commands: lit under the pointer, dark while it is
+ * pressed, and faint while there is nothing for it to do. */
+static void draw_command(Viewer *v, cairo_t *cr, GtkWidget *widget, int command)
+{
+    gboolean able = command != COMMAND_SAVE || v->savable;
+    gboolean pressed = command == v->command_pressed && command == v->command_hover;
+    gboolean lit = pressed || (command == v->command_hover && v->command_pressed < 0);
+    double r = NODE_RADIUS, l = ITEM_X + 0.5, t = command_y(command) + 0.5;
+    double w = NODE_W - 1, h = COMMAND_H - 1;
+
+    cairo_new_sub_path(cr);
+    cairo_arc(cr, l + w - r, t + r, r, -G_PI_2, 0);
+    cairo_arc(cr, l + w - r, t + h - r, r, 0, G_PI_2);
+    cairo_arc(cr, l + r, t + h - r, r, G_PI_2, G_PI);
+    cairo_arc(cr, l + r, t + r, r, G_PI, 3 * G_PI_2);
+    cairo_close_path(cr);
+    set_colour(cr, pressed ? 0x1c1d20 : 0x3a3d44);
+    cairo_fill_preserve(cr);
+    set_colour(cr, lit ? COLOUR_LIT : able ? 0x7a808a : 0x4a4d54);
+    cairo_set_line_width(cr, 1);
+    cairo_stroke(cr);
+
+    PangoLayout *label = gtk_widget_create_pango_layout(widget, commands[command]);
+    int label_w, label_h;
+    pango_layout_get_pixel_size(label, &label_w, &label_h);
+    set_colour(cr, able ? 0xececec : 0x6b7079);
+    cairo_move_to(cr, ITEM_X + (NODE_W - label_w) / 2.0,
+                  command_y(command) + (COMMAND_H - label_h) / 2.0);
+    pango_cairo_show_layout(cr, label);
+    g_object_unref(label);
+}
+
 static gboolean on_palette_draw(GtkWidget *palette, cairo_t *cr, Viewer *v)
 {
     int h = gtk_widget_get_allocated_height(palette);
@@ -1778,6 +2598,25 @@ static gboolean on_palette_draw(GtkWidget *palette, cairo_t *cr, Viewer *v)
     for (int kind = 0; kind < KINDS; kind++)
         draw_item(v, cr, palette, kind, ITEM_X, item_y(kind),
                   kind == lit ? LOOK_LIT : LOOK_PLAIN, 1);
+
+    /* Under the nodes, the graph: what it is called, shortened to fit, and its commands. */
+    title = gtk_widget_create_pango_layout(palette, "Graph");
+    set_colour(cr, 0x9a9da3);
+    cairo_move_to(cr, ITEM_X, item_y(KINDS) + GRAPH_Y);
+    pango_cairo_show_layout(cr, title);
+    char *label = graph_label(v);
+    char *markup = g_markup_printf_escaped("<small>%s</small>", label);
+    pango_layout_set_markup(title, markup, -1);
+    pango_layout_set_width(title, NODE_W * PANGO_SCALE);
+    pango_layout_set_ellipsize(title, PANGO_ELLIPSIZE_MIDDLE);
+    set_colour(cr, 0xb4b8c0);
+    cairo_move_to(cr, ITEM_X, item_y(KINDS) + GRAPH_NAME_Y);
+    pango_cairo_show_layout(cr, title);
+    g_free(markup);
+    g_free(label);
+    g_object_unref(title);
+    for (int command = 0; command < COMMANDS; command++)
+        draw_command(v, cr, palette, command);
     draw_placing(cr, palette, v);
     return TRUE;
 }
@@ -1797,15 +2636,19 @@ static gboolean on_palette_press(GtkWidget *palette, GdkEventButton *e, Viewer *
         v->place_dx = e->x - ITEM_X;
         v->place_dy = e->y - item_y(kind);
         place_at(v, e->x, e->y);
+    } else if (e->type == GDK_BUTTON_PRESS && e->button == GDK_BUTTON_PRIMARY && !v->placing) {
+        v->command_pressed = command_at(v, e->x, e->y);
+        palette_changed(v);
     }
     return TRUE;
 }
 
 static gboolean on_palette_motion(GtkWidget *palette, GdkEventMotion *e, Viewer *v)
 {
-    int hover = item_at(e->x, e->y);
-    gboolean changed = hover != v->item_hover;
+    int hover = item_at(e->x, e->y), command = command_at(v, e->x, e->y);
+    gboolean changed = hover != v->item_hover || command != v->command_hover;
     v->item_hover = hover;
+    v->command_hover = command;
     if (v->placing)
         place_at(v, e->x, e->y);
     else if (changed)
@@ -1815,6 +2658,15 @@ static gboolean on_palette_motion(GtkWidget *palette, GdkEventMotion *e, Viewer 
 
 static gboolean on_palette_release(GtkWidget *palette, GdkEventButton *e, Viewer *v)
 {
+    /* A button does its command once it is let go, if the pointer is still on it. */
+    if (e->button == GDK_BUTTON_PRIMARY && v->command_pressed >= 0) {
+        int command = v->command_pressed;
+        v->command_pressed = -1;
+        palette_changed(v);
+        if (command_at(v, e->x, e->y) == command)
+            run_command(v, command);
+        return TRUE;
+    }
     if (e->button != GDK_BUTTON_PRIMARY || !v->placing)
         return TRUE;
     place_at(v, e->x, e->y);
@@ -1827,6 +2679,7 @@ static gboolean on_palette_release(GtkWidget *palette, GdkEventButton *e, Viewer
 static gboolean on_palette_crossing(GtkWidget *palette, GdkEventCrossing *e, Viewer *v)
 {
     v->item_hover = e->type == GDK_ENTER_NOTIFY ? item_at(e->x, e->y) : -1;
+    v->command_hover = e->type == GDK_ENTER_NOTIFY ? command_at(v, e->x, e->y) : -1;
     /* GDK holds back the motion that crossed the palette's edge until the next event
      * arrives, so the crossing itself has to move the node. */
     if (v->placing)
@@ -1838,6 +2691,8 @@ static gboolean on_palette_crossing(GtkWidget *palette, GdkEventCrossing *e, Vie
 
 static gboolean on_palette_grab_broken(GtkWidget *palette, GdkEventGrabBroken *e, Viewer *v)
 {
+    v->command_pressed = -1;
+    palette_changed(v);
     end_placing(v);
     return FALSE;
 }
@@ -1845,7 +2700,20 @@ static gboolean on_palette_grab_broken(GtkWidget *palette, GdkEventGrabBroken *e
 static gboolean on_key_press(GtkWidget *window, GdkEventKey *e, Viewer *v)
 {
     double cx = v->view_w / 2.0, cy = v->view_h / 2.0;
-    /* While a strength is typed, every key goes to it and none does anything else. */
+    /* With Ctrl, O opens a graph and S saves this one, or with Shift as well saves it to
+     * another file. A strength that was being typed is kept first. */
+    guint held = e->state & gtk_accelerator_get_default_mod_mask();
+    guint letter = gdk_keyval_to_lower(e->keyval);
+    gboolean shift = (held & GDK_SHIFT_MASK) != 0;
+    if ((held & ~GDK_SHIFT_MASK) == GDK_CONTROL_MASK &&
+        (letter == GDK_KEY_o || letter == GDK_KEY_s)) {
+        if (letter == GDK_KEY_s)
+            run_command(v, shift ? COMMAND_SAVE_AS : COMMAND_SAVE);
+        else if (!shift)
+            run_command(v, COMMAND_OPEN);
+        return TRUE;
+    }
+    /* While a strength is typed, every other key goes to it and none does anything else. */
     if (v->typing) {
         type_key(v, e->keyval);
         return TRUE;
@@ -1865,6 +2733,7 @@ static gboolean on_key_press(GtkWidget *window, GdkEventKey *e, Viewer *v)
             if (v->drag == DRAG_NODE) {
                 v->drag_node->x = v->from_x;
                 v->drag_node->y = v->from_y;
+                graph_changed(v);
             } else if (v->drag == DRAG_SLIDER) {
                 int least, most;
                 *slider_value(v->drag_node, v->drag_slider, &least, &most) = v->from_value;
@@ -1951,8 +2820,8 @@ static void on_realize(GtkWidget *area, Viewer *v)
 int main(int argc, char **argv)
 {
     gtk_init(&argc, &argv);
-    if (argc != 2) {
-        g_printerr("usage: %s IMAGE\n", argv[0]);
+    if (argc != 2 && argc != 3) {
+        g_printerr("usage: %s IMAGE [GRAPH]\n", argv[0]);
         return 2;
     }
 
@@ -1990,13 +2859,21 @@ int main(int argc, char **argv)
     v.lit_port = BODY;
     v.menu_row = -1;
     v.item_hover = -1;
+    v.command_hover = v.command_pressed = -1;
+    v.open_x = v.img_w / 2.0;
+    v.open_y = v.img_h / 2.0;
     cairo_surface_t *nowhere = cairo_image_surface_create(CAIRO_FORMAT_A8, 1, 1);
     v.probe = cairo_create(nowhere);
     cairo_surface_destroy(nowhere);
     g_object_unref(pixbuf);
+    v.saved = graph_text(&v, FALSE);
+    char *kept = folder_file();
+    g_file_get_contents(kept, &v.folder, NULL, NULL);
+    g_free(kept);
 
     v.window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_default_size(GTK_WINDOW(v.window), PALETTE_W + CANVAS_W, CANVAS_H);
+    g_signal_connect(v.window, "delete-event", G_CALLBACK(on_delete), &v);
     g_signal_connect(v.window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
     g_signal_connect(v.window, "key-press-event", G_CALLBACK(on_key_press), &v);
 
@@ -2035,6 +2912,10 @@ int main(int argc, char **argv)
     gtk_box_pack_start(GTK_BOX(box), v.area, TRUE, TRUE, 0);
     gtk_container_add(GTK_CONTAINER(v.window), box);
 
+    if (argc == 3 && !open_graph(&v, argv[2], &error)) {
+        g_printerr("%s: %s: %s\n", argv[0], argv[2], error->message);
+        return 1;
+    }
     gtk_widget_show_all(v.window);
     gtk_main();
 
@@ -2049,6 +2930,10 @@ int main(int argc, char **argv)
     cairo_surface_destroy(v.thumb);
     cairo_surface_destroy(v.image);
     g_ptr_array_unref(v.nodes);
+    g_free(v.graph_path);
+    g_free(v.saved);
+    g_free(v.saved_view);
+    g_free(v.folder);
     g_free(v.name);
     return 0;
 }
