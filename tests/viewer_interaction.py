@@ -3452,8 +3452,10 @@ def export_checks(cursor):
         win.wait_for(True, f"{what}: the Export button afterwards", lambda rows: button(rows) == idle, palette=True)
 
     with tempfile.TemporaryDirectory() as tmp:
-        big, out, graph = os.path.join(tmp, "big.png"), os.path.join(tmp, "out"), os.path.join(tmp, "look.json")
+        big, out, graphs = os.path.join(tmp, "big.png"), os.path.join(tmp, "out"), os.path.join(tmp, "graphs")
+        graph = os.path.join(graphs, "look.json")
         os.mkdir(out)
+        os.mkdir(graphs)
         idle = None  # how the palette's Export button looks while no image is being exported
         GdkPixbuf.Pixbuf.new_from_bytes(
             GLib.Bytes.new(b"".join(source)), GdkPixbuf.Colorspace.RGB, False, 8, wide, high, wide * 3
@@ -3523,9 +3525,10 @@ def export_checks(cursor):
             session.titled("*Untitled", 173, "after exporting a graph")
 
             # Fitted to the canvas, the image shows whole but smaller than it is, and the
-            # file is no smaller for that. The box starts where the last image was exported
-            # to, so a name alone is enough, and one with another ending than a PNG image's
-            # gets that as well, since that is what the file holds.
+            # file is no smaller for that. No graph has been opened or saved yet, so the
+            # box starts where the last image was exported to, and a name alone is enough.
+            # One with another ending than a PNG image's gets that as well, since that is
+            # what the file holds.
             xdo("key", "0")
             session.titled("*Untitled", 74, "after fitting a graph to export")
             xdo("key", "ctrl+e")
@@ -3548,7 +3551,7 @@ def export_checks(cursor):
             holds(win, os.path.join(out, "masked.PNG"), dark, "a graph exported while a mask shows")
             xdo("key", "Escape", "Escape")
 
-            # The graph is saved, for another viewer to export.
+            # The graph is saved, for another viewer to export, in a folder of its own.
             xdo("key", "ctrl+s")
             session.choose("Save Graph", graph, "saving a graph to export")
             session.alone("after saving a graph to export")
@@ -3556,7 +3559,9 @@ def export_checks(cursor):
 
             # Nothing shows through the file. Where the graph lets the canvas show through,
             # the file has white behind it instead: the image mixed with nothing at 50% is
-            # half there all over, and the rest of the way to white.
+            # half there all over, and the rest of the way to white. The box now starts in
+            # the folder that the graph was saved to, and no longer where the last image
+            # was exported to, so that is where a name alone puts the file.
             win.drag(dot(half, OUTPUT), dot(preview, 0, inputs=1))
             session.titled("*look.json", 100, "after wiring another node to export")
             xdo("key", "ctrl+e")
@@ -3564,7 +3569,8 @@ def export_checks(cursor):
             session.alone("after exporting an image that shows through")
             paler = bytes(round(value) for value in faded([bytes(range(256))], (255, 255, 255), 50)[0])
             pale = [row.translate(paler) for row in source]
-            holds(win, os.path.join(out, "half.png"), pale, "an image that shows through", within=1)
+            holds(win, os.path.join(graphs, "half.png"), pale, "an image that shows through", within=1)
+            assert not os.path.exists(os.path.join(out, "half.png")), "the box started where an image was last exported"
 
             # With the Image node gone the graph makes nothing of the image, and the file
             # is white all over. The name is that of a file that is there, which is
@@ -3576,21 +3582,22 @@ def export_checks(cursor):
             win.settled()
             for key in ("Escape", "alt+r"):
                 xdo("key", "ctrl+e")
-                session.choose("Export Image", "dark", "exporting over a file")
+                session.choose("Export Image", "half", "exporting over a file")
                 session.answer(key, "exporting over a file")
                 session.alone(f"after answering {key} to exporting over a file")
                 if key == "Escape":
                     session.quiet("declining to export over a file")
-                    holds(win, os.path.join(out, "dark.png"), dark, "a file that was not to be replaced")
-            holds(win, os.path.join(out, "dark.png"), [b"\xff" * wide * 3] * high, "a graph that makes nothing")
-            assert sorted(os.listdir(out)) == ["dark.png", "half.png", "masked.PNG", "small.tif.png"], os.listdir(out)
+                    holds(win, os.path.join(graphs, "half.png"), pale, "a file that was not to be replaced", within=1)
+            holds(win, os.path.join(graphs, "half.png"), [b"\xff" * wide * 3] * high, "a graph that makes nothing")
+            assert sorted(os.listdir(out)) == ["dark.png", "masked.PNG", "small.tif.png"], os.listdir(out)
+            assert sorted(os.listdir(graphs)) == ["half.png", "look.json"], os.listdir(graphs)
             assert session.viewer.poll() is None, "viewer exited"
         finally:
             session.close()
 
         # A viewer that is started with a graph exports what it makes without the graph
         # being touched. The name it offers is the graph's, with a PNG image's ending, in
-        # the graph's folder.
+        # the folder that the graph was opened from.
         session = Session(tmp, graph, image=big)
         try:
             win = session.win
@@ -3598,8 +3605,19 @@ def export_checks(cursor):
             xdo("key", "ctrl+e")
             session.choose("Export Image", None, "exporting a graph from a file")
             session.alone("after exporting a graph from a file")
-            holds(win, os.path.join(tmp, "look.png"), dark, "a graph from a file, exported")
+            holds(win, os.path.join(graphs, "look.png"), dark, "a graph from a file, exported")
             session.titled("look.json", 100, "after exporting a graph from a file")
+            # An image can be exported to another folder, by a name that says which. The
+            # box starts in the graph's folder again all the same, where it offers the
+            # name that the image was last exported by.
+            xdo("key", "ctrl+e")
+            session.choose("Export Image", os.path.join(out, "apart"), "exporting to another folder")
+            session.alone("after exporting to another folder")
+            holds(win, os.path.join(out, "apart.png"), dark, "a graph exported to another folder")
+            xdo("key", "ctrl+e")
+            session.choose("Export Image", None, "exporting after exporting to another folder")
+            session.alone("after exporting again")
+            holds(win, os.path.join(graphs, "apart.png"), dark, "a graph exported after one to another folder")
         finally:
             session.close()
 
@@ -3607,7 +3625,8 @@ def export_checks(cursor):
         # working meanwhile. Until the file is there the Export button says that it is on
         # its way, and is no button: Ctrl+E asks for no other file.
         vast = (6000, 4000)
-        huge, slow, last = (os.path.join(folder, name) for folder, name in ((tmp, "huge.png"), (out, "slow.png"), (out, "last.png")))
+        huge, slow = os.path.join(tmp, "huge.png"), os.path.join(out, "slow.png")
+        last = os.path.join(graphs, "last.png")  # where a name alone puts a file, in a viewer after those
         # Pixels that are alike enough to be worth packing down and unlike enough to make
         # that slow, in a file that is not packed down at all, to be quick to make.
         noise = os.urandom(vast[0] * vast[1] * 3).translate(bytes(value & 15 for value in range(256)))

@@ -2985,18 +2985,23 @@ static char *choose_file(Viewer *v, Choice choice)
     gtk_file_filter_add_pattern(all, "*");
     gtk_file_chooser_add_filter(chooser, all);
     gtk_file_chooser_set_do_overwrite_confirmation(chooser, TRUE);
-    /* A graph is saved by the name it has, if it has one, and an image is exported by the
-     * name that the last one was. One with none is saved or exported, and a graph to open
-     * is looked for, where a graph was last opened or saved, if that folder is still
-     * there. */
-    if (kept && saving)
+    /* A graph is saved by the name it has, if it has one. One with none is saved, and one
+     * to open is looked for, where a graph was last opened or saved, if that folder is
+     * still there. An image is exported there too, by the name that the last one was, and
+     * where the last one was only for want of such a folder. */
+    gboolean there = v->folder && g_file_test(v->folder, G_FILE_TEST_IS_DIR);
+    if (kept && saving && !(exporting && there)) {
         gtk_file_chooser_set_filename(chooser, kept);
-    else if (v->folder && g_file_test(v->folder, G_FILE_TEST_IS_DIR))
-        gtk_file_chooser_set_current_folder(chooser, v->folder);
-    if (!kept && saving) {
-        char *untitled = exporting ? export_name(v) : g_strdup("untitled" GRAPH_SUFFIX);
-        gtk_file_chooser_set_current_name(chooser, untitled);
-        g_free(untitled);
+    } else {
+        if (there)
+            gtk_file_chooser_set_current_folder(chooser, v->folder);
+        char *offered = !saving     ? NULL
+                        : !exporting ? g_strdup("untitled" GRAPH_SUFFIX)
+                        : kept       ? g_filename_display_basename(kept)
+                                     : export_name(v);
+        if (offered)
+            gtk_file_chooser_set_current_name(chooser, offered);
+        g_free(offered);
     }
 
     char *path = NULL;
