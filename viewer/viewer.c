@@ -1,8 +1,8 @@
 /* Image viewer: drag to pan, scroll to zoom about the pointer. A palette on the left holds
  * nodes that are dragged onto the canvas, where dragging a node moves it and dragging from
  * its output dot to another node's input dot wires the two together. An image node puts
- * out the image, a blend node mixes its two inputs, and the canvas shows whatever is wired
- * into a preview node. */
+ * out the image, a blend node mixes its two inputs, a colour node adjusts the colours of
+ * its input, and the canvas shows whatever is wired into a preview node. */
 
 #include <gtk/gtk.h>
 #include <math.h>
@@ -18,28 +18,35 @@
 #define PALETTE_W 152
 #define NODE_W 120      /* a node is the same size in the palette and at every zoom on the canvas */
 #define NODE_H 40
+#define COLOUR_H 104    /* a colour node is taller, to hold a slider for each of its settings */
 #define NODE_RADIUS 6
 #define NODE_INPUTS 2   /* the most input dots down a node's left edge, numbered from the top */
 #define OUTPUT NODE_INPUTS /* the number of the output dot, on the right edge */
 #define BODY (-1)       /* the part of a node that is none of its dots */
-#define SLIDER (-2)     /* the part of a blend node that sets its strength */
+#define SLIDER (-5)     /* the part of a node that is its slider, or the first of several: the
+                         * ones below that are numbered on down from here */
 #define SLIDER_X 10     /* where a slider's track starts, from the node's top-left corner... */
 #define SLIDER_Y 32
-#define SLIDER_W 100    /* ...and its length, which is a pixel for each percent */
+#define SLIDER_W 100    /* ...and its length, which on a blend node is a pixel for each percent */
 #define SLIDER_REACH 3.5 /* how far above or below the track the pointer can be to use it */
-#define FIGURE (-3)     /* the part of a blend node that shows its strength in figures... */
+#define SETTING_Y 47    /* where the track of a colour node's first slider is... */
+#define SETTING_ROW 24  /* ...and how far below each one the next is */
+#define SETTING_MAX 100 /* a colour node's settings go this far either side of nothing */
+#define FIGURE (-2)     /* the part of a blend node that shows its strength in figures... */
 #define FIGURE_X 77     /* ...which is a box this far from the node's top-left corner... */
 #define FIGURE_Y 7
 #define FIGURE_W 35     /* ...and of this size, with room for "100%" */
 #define FIGURE_H 17
 #define FIGURES 3       /* the most digits a strength is typed with */
-#define MENU (-4)       /* the part of a blend node that opens the menu of its modes... */
+#define MENU (-3)       /* the part of a blend node that opens the menu of its modes... */
 #define BUTTON_X 63     /* ...which is a box this far from the node's left edge and this wide, */
 #define BUTTON_W 13     /* at the height of the strength's */
 #define MENU_X 6        /* where that menu opens, from the node's top-left corner... */
 #define MENU_Y 25
 #define MENU_W 84       /* ...its width, and the height of each mode in it */
 #define MENU_ROW 20
+#define RESET (-4)      /* the part of a colour node that puts its settings back to nothing,
+                         * which is where a blend node shows its strength */
 #define FLAG_H 11       /* height of the flags that name a blend node's inputs... */
 #define FLAG_GAP 2      /* ...and how far above and below the node they are */
 #define STRENGTH 50     /* the strength of a new blend node, in percent */
@@ -57,18 +64,23 @@
 #define ITEM_X 16       /* where the palette shows the first of its nodes */
 #define ITEM_Y 44
 #define ITEM_GAP 12     /* the space between one of the palette's nodes and the next */
+#define BAND_PIXELS (1 << 18) /* the least of an image that is worth a thread to adjust */
+#define MAX_BANDS 16    /* the most threads that an image is shared out among */
 
 /* What a node does, in the order the palette shows them. */
-typedef enum { KIND_IMAGE, KIND_BLEND, KIND_PREVIEW, KINDS } Kind;
+typedef enum { KIND_IMAGE, KIND_BLEND, KIND_COLOUR, KIND_PREVIEW, KINDS } Kind;
 
 static const struct {
     const char *label;
     int inputs;            /* how many input dots it has */
     gboolean output;       /* whether it has an output dot */
+    int sliders;           /* how many sliders it has */
+    int height;
 } kinds[KINDS] = {
-    [KIND_IMAGE] = { "Image", 0, TRUE },
-    [KIND_BLEND] = { "Blend", 2, TRUE },
-    [KIND_PREVIEW] = { "Preview", 1, FALSE },
+    [KIND_IMAGE] = { "Image", 0, TRUE, 0, NODE_H },
+    [KIND_BLEND] = { "Blend", 2, TRUE, 1, NODE_H },
+    [KIND_COLOUR] = { "Color", 1, TRUE, 3, COLOUR_H },
+    [KIND_PREVIEW] = { "Preview", 1, FALSE, 0, NODE_H },
 };
 
 /* What a blend node mixes into its first input: its second input as it is, or the two
@@ -81,6 +93,12 @@ static const char *const modes[MODES] = { "Normal", "Multiply", "Screen" };
  * and the one laid on top of it. */
 static const char *const blend_inputs[NODE_INPUTS] = { "Base", "Layer" };
 
+/* What a colour node adjusts, in the order that it does so and that its sliders are in,
+ * from the top. */
+typedef enum { BRIGHTNESS, CONTRAST, SATURATION, SETTINGS } Setting;
+
+static const char *const settings[SETTINGS] = { "Brightness", "Contrast", "Saturation" };
+
 typedef struct Node Node;
 struct Node {
     Kind kind;
@@ -88,7 +106,10 @@ struct Node {
     Node *in[NODE_INPUTS]; /* the node whose output is wired to each input, or NULL */
     Mode mode;             /* of a blend node */
     int strength;          /* of a blend node: how much of that it mixes in, in percent */
-    cairo_surface_t *out;  /* what the node puts out, kept only while the preview is worked out */
+    int setting[SETTINGS]; /* of a colour node: how far up or down it takes each, 0 for neither */
+    cairo_surface_t *out;  /* what the node puts out, if that is worked out. It is kept for as
+                            * long as it holds good and the canvas shows something made from it,
+                            * so that a change further on has only what follows to work out. */
     gboolean worked_out;
 };
 
@@ -102,8 +123,8 @@ typedef struct {
 } Wire;
 
 /* What a held button is doing: moving the view, moving a node, pulling a new wire out of
- * an output, sliding a blend node's strength, or nothing more after picking a wire. */
-typedef enum { DRAG_NONE, DRAG_VIEW, DRAG_NODE, DRAG_WIRE, DRAG_STRENGTH, DRAG_PICK } Drag;
+ * an output, sliding one of a node's sliders, or nothing more after picking a wire. */
+typedef enum { DRAG_NONE, DRAG_VIEW, DRAG_NODE, DRAG_WIRE, DRAG_SLIDER, DRAG_PICK } Drag;
 
 typedef struct {
     GtkWidget *window, *area, *palette;
@@ -117,12 +138,13 @@ typedef struct {
     double ox, oy;         /* image origin in widget coordinates */
     gboolean fitted;       /* a fitted view follows the window size until the user moves it */
     GdkCursor *hand, *fist, *cross, *point; /* open and closed hand, wiring, picking a wire, */
-    GdkCursor *slide, *text; /* sliding a strength, a strength to type... */
+    GdkCursor *slide, *text; /* sliding a slider, a strength to type... */
     GdkCursor *cursor;     /* ...and which of them is showing */
     guint drag_button;     /* 0 when not dragging */
     Drag drag;             /* what the drag is moving */
     Node *drag_node;       /* the node being moved, the one a wire is being pulled out of, or
-                            * the one whose strength is being slid */
+                            * the one with the slider that is being slid... */
+    int drag_slider;       /* ...and which of its sliders that is, from the top */
     double ptr_x, ptr_y;   /* where the pointer was last seen */
     gboolean ptr_inside;   /* the pointer is over the canvas */
     double press_x, press_y;
@@ -133,9 +155,9 @@ typedef struct {
     double held_x, held_y; /* image point that zoom is holding at (zoom_x, zoom_y) */
     GPtrArray *nodes;      /* the Nodes on the canvas, drawn in this order */
     Node *lit;             /* the node a drag would act on or is moving, or NULL... */
-    int lit_port;          /* ...and which part: BODY to move it, a dot to wire it, SLIDER,
-                            * or FIGURE or MENU, where a click would start typing or open
-                            * the menu */
+    int lit_port;          /* ...and which part: BODY to move it, a dot to wire it, one of its
+                            * sliders, or FIGURE, MENU or RESET, where a click would start
+                            * typing, open the menu or put the settings back */
     Node *menu;            /* the blend node whose menu of modes is open, or NULL... */
     int menu_row;          /* ...the mode in it that is under the pointer, or -1... */
     gboolean menu_shut;    /* ...and whether the press on the moved node shut that node's menu */
@@ -148,10 +170,13 @@ typedef struct {
     gboolean typed_over;   /* ...and whether they are still the old ones, which typing replaces */
     double node_dx, node_dy; /* from the moved node's top-left corner to the pointer */
     double from_x, from_y; /* where the moved node was picked up */
-    int from_strength;     /* the strength the slid node had before */
+    int from_value;        /* what the slider being slid was set to before */
     Wire hot;              /* the wire that a click would pick */
     Wire picked;           /* the wire that Delete would remove... */
     Node *picked_node;     /* ...or the node that it would; never both */
+    Node *keyed;           /* the picked node if it was by one of its sliders that it was picked,
+                            * which the arrow keys then nudge, or NULL... */
+    int keyed_slider;      /* ...and which of its sliders that is, from the top */
     cairo_t *probe;        /* for finding the wire under the pointer; nothing is drawn with it */
     GdkCursor *palette_cursor;   /* which cursor the palette is showing */
     int item_hover;              /* the kind of the palette's node under the pointer, or -1 */
@@ -206,7 +231,7 @@ static void node_corner(Viewer *v, Node *node, double *x, double *y)
 {
     double s = view_scale(v);
     *x = drawn_origin(v, v->ox) + drawn_origin(v, node->x * s - NODE_W / 2.0);
-    *y = drawn_origin(v, v->oy) + drawn_origin(v, node->y * s - NODE_H / 2.0);
+    *y = drawn_origin(v, v->oy) + drawn_origin(v, node->y * s - kinds[node->kind].height / 2.0);
 }
 
 /* Put a node where its top-left corner is drawn at (x, y). */
@@ -214,16 +239,16 @@ static void set_node_corner(Viewer *v, Node *node, double x, double y)
 {
     double s = view_scale(v);
     node->x = (drawn_origin(v, x) + NODE_W / 2.0 - drawn_origin(v, v->ox)) / s;
-    node->y = (drawn_origin(v, y) + NODE_H / 2.0 - drawn_origin(v, v->oy)) / s;
+    node->y = (drawn_origin(v, y) + kinds[node->kind].height / 2.0 - drawn_origin(v, v->oy)) / s;
 }
 
-/* Whether a node covers the point (x, y) measured from its top-left corner. */
-static gboolean in_node(double x, double y)
+/* Whether a node of some kind covers the point (x, y) measured from its top-left corner. */
+static gboolean in_node(Kind kind, double x, double y)
 {
-    double r = NODE_RADIUS;
-    if (x < 0 || x >= NODE_W || y < 0 || y >= NODE_H)
+    double r = NODE_RADIUS, h = kinds[kind].height;
+    if (x < 0 || x >= NODE_W || y < 0 || y >= h)
         return FALSE;
-    return hypot(x - CLAMP(x, r, NODE_W - r), y - CLAMP(y, r, NODE_H - r)) <= r;
+    return hypot(x - CLAMP(x, r, NODE_W - r), y - CLAMP(y, r, h - r)) <= r;
 }
 
 /* Whether a kind of node has the dot of some number. */
@@ -237,7 +262,7 @@ static gboolean has_port(Kind kind, int port)
 static void port_offset(Kind kind, int port, double *x, double *y)
 {
     *x = port == OUTPUT ? NODE_W - 0.5 : 0.5;
-    *y = NODE_H / 2.0;
+    *y = kinds[kind].height / 2.0;
     if (port != OUTPUT)
         *y += (port - (kinds[kind].inputs - 1) / 2.0) * 16;
 }
@@ -252,16 +277,54 @@ static void port_centre(Viewer *v, Node *node, int port, double *x, double *y)
     *y += py;
 }
 
-/* Whether the slider of a blend node is at the point (x, y) measured from the node's
- * top-left corner. */
-static gboolean on_slider(double x, double y)
+/* Which of a node's sliders a part of it is, from the top, or -1 if it is not one. */
+static int slider_of(int part)
 {
-    return x >= SLIDER_X - 0.5 && x <= SLIDER_X + SLIDER_W + 0.5 &&
-           fabs(y - SLIDER_Y) <= SLIDER_REACH;
+    return part <= SLIDER ? SLIDER - part : -1;
+}
+
+/* How far below the top of a node of some kind the track of one of its sliders is. */
+static double slider_y(Kind kind, int slider)
+{
+    return kind == KIND_COLOUR ? SETTING_Y + slider * SETTING_ROW : SLIDER_Y;
+}
+
+/* What one of a node's sliders sets, and the least and the most that can be. */
+static int *slider_value(Node *node, int slider, int *least, int *most)
+{
+    if (node->kind == KIND_COLOUR) {
+        *least = -SETTING_MAX;
+        *most = SETTING_MAX;
+        return &node->setting[slider];
+    }
+    *least = 0;
+    *most = 100;
+    return &node->strength;
+}
+
+/* Which slider of a node of some kind is at the point (x, y) measured from the node's
+ * top-left corner, or -1. */
+static int slider_at(Kind kind, double x, double y)
+{
+    if (x < SLIDER_X - 0.5 || x > SLIDER_X + SLIDER_W + 0.5)
+        return -1;
+    for (int slider = 0; slider < kinds[kind].sliders; slider++)
+        if (fabs(y - slider_y(kind, slider)) <= SLIDER_REACH)
+            return slider;
+    return -1;
+}
+
+/* Whether a colour node has any setting that is not at nothing. */
+static gboolean is_set(const Node *node)
+{
+    for (int i = 0; i < SETTINGS; i++)
+        if (node->setting[i])
+            return TRUE;
+    return FALSE;
 }
 
 /* Whether the strength of a blend node is shown at the point (x, y) measured from the
- * node's top-left corner. */
+ * node's top-left corner, which is also where a colour node has its reset. */
 static gboolean on_figure(double x, double y)
 {
     return x >= FIGURE_X && x < FIGURE_X + FIGURE_W && y >= FIGURE_Y && y < FIGURE_Y + FIGURE_H;
@@ -275,7 +338,8 @@ static gboolean on_button(double x, double y)
 }
 
 /* The topmost node at (x, y) on the canvas, or NULL, and the part of it that is there:
- * the nearest of its dots that is within reach, or else its SLIDER, FIGURE, MENU or BODY. */
+ * the nearest of its dots that is within reach, or else one of its sliders, its FIGURE,
+ * its MENU, its RESET if that has anything to put back, or its BODY. */
 static Node *node_at(Viewer *v, double x, double y, int *part)
 {
     if (x < 0 || x >= v->view_w || y < 0 || y >= v->view_h)
@@ -296,13 +360,16 @@ static Node *node_at(Viewer *v, double x, double y, int *part)
                 *part = port;
             }
         }
-        if (*part == BODY && node->kind == KIND_BLEND && on_slider(x - nx, y - ny))
-            *part = SLIDER;
+        int slider = slider_at(node->kind, x - nx, y - ny);
+        if (*part == BODY && slider >= 0)
+            *part = SLIDER - slider;
         if (*part == BODY && node->kind == KIND_BLEND && on_figure(x - nx, y - ny))
             *part = FIGURE;
         if (*part == BODY && node->kind == KIND_BLEND && on_button(x - nx, y - ny))
             *part = MENU;
-        if (*part != BODY || in_node(x - nx, y - ny))
+        if (*part == BODY && node->kind == KIND_COLOUR && is_set(node) && on_figure(x - nx, y - ny))
+            *part = RESET;
+        if (*part != BODY || in_node(node->kind, x - nx, y - ny))
             return node;
     }
     return NULL;
@@ -347,9 +414,10 @@ static double ramp(double from, double to, double x)
     return t * t * (3 - 2 * t);
 }
 
-/* Add to the path a wire from an output dot at (x0, y0) to an input dot at (x1, y1) on a
- * node whose top and bottom edges are at top1 and bottom1, or to the pointer, for which
- * those are both y1. It leaves the one to the right and arrives at the other from the left.
+/* Add to the path a wire from an output dot at (x0, y0), on a node whose top and bottom
+ * edges are at top0 and bottom0, to an input dot at (x1, y1) on a node whose own are at
+ * top1 and bottom1, or to the pointer, for which those are both y1. It leaves the one to
+ * the right and arrives at the other from the left.
  *
  * To an input further right that is one curve. To an input further left such a curve
  * would fold back along itself, flat when the two are level, so the wire turns round
@@ -357,10 +425,9 @@ static double ramp(double from, double to, double x)
  * input. The level stretch runs between the two nodes if there is room for it there, and
  * otherwise bows out below them both. The turn comes on gradually as the input passes
  * the output, so that the wire bends rather than jumps as a node is dragged across. */
-static void wire_path(cairo_t *cr, double x0, double y0, double x1, double y1, double top1,
-                      double bottom1)
+static void wire_path(cairo_t *cr, double x0, double y0, double top0, double bottom0,
+                      double x1, double y1, double top1, double bottom1)
 {
-    double top0 = y0 - NODE_H / 2.0, bottom0 = y0 + NODE_H / 2.0;
     double turn = G_PI * ramp(24, 88, x0 - x1);
     double level = MAX(bottom0, bottom1) + WIRE_BELOW;
     if (top1 - bottom0 >= WIRE_ROOM)
@@ -391,11 +458,13 @@ static void wire_path(cairo_t *cr, double x0, double y0, double x1, double y1, d
 /* Add to the path the wire into one of a node's inputs. */
 static void input_wire_path(Viewer *v, cairo_t *cr, Node *node, int port)
 {
-    double x0, y0, x1, y1, x, y;
+    double x0, y0, x1, y1, x, top0, top1;
     port_centre(v, node->in[port], OUTPUT, &x0, &y0);
     port_centre(v, node, port, &x1, &y1);
-    node_corner(v, node, &x, &y);
-    wire_path(cr, x0, y0, x1, y1, y, y + NODE_H);
+    node_corner(v, node->in[port], &x, &top0);
+    node_corner(v, node, &x, &top1);
+    wire_path(cr, x0, y0, top0, top0 + kinds[node->in[port]->kind].height, x1, y1, top1,
+              top1 + kinds[node->kind].height);
 }
 
 static gboolean same_wire(Wire a, Wire b)
@@ -428,19 +497,19 @@ static Wire wire_at(Viewer *v, double x, double y)
 /* An open hand on the canvas, closing into a fist during a drag, a cross on an output dot
  * and while a wire is pulled out of one, arrows to either side on a slider and while it is
  * slid, a text cursor on a strength that a click would start typing, and a pointing hand
- * on a wire, on the button that opens a menu and on a mode in the menu. */
+ * on a wire, on the button that opens a menu, on a mode in the menu and on a reset. */
 static void update_cursor(Viewer *v)
 {
     GdkWindow *win = gtk_widget_get_window(v->area);
     GdkCursor *cursor = v->drag_button ? v->fist : v->hand;
     if (v->drag == DRAG_WIRE || (!v->drag_button && v->lit && v->lit_port == OUTPUT))
         cursor = v->cross;
-    else if (v->drag == DRAG_STRENGTH || (!v->drag_button && v->lit && v->lit_port == SLIDER))
+    else if (v->drag == DRAG_SLIDER || (!v->drag_button && v->lit && slider_of(v->lit_port) >= 0))
         cursor = v->slide;
     else if (!v->drag_button && v->lit && v->lit_port == FIGURE)
         cursor = v->text;
     else if (v->drag == DRAG_PICK || v->hot.node || v->menu_row >= 0 ||
-             (!v->drag_button && v->lit && v->lit_port == MENU))
+             (!v->drag_button && v->lit && (v->lit_port == MENU || v->lit_port == RESET)))
         cursor = v->point;
     if (win && cursor != v->cursor) {
         gdk_window_set_cursor(win, cursor);
@@ -450,7 +519,8 @@ static void update_cursor(Viewer *v)
 
 /* What a press at the pointer would act on is lit: a node it would move, an output dot it
  * would pull a wire out of, a slider it would slide, a strength a click would start
- * typing, a button a click would open a menu from, or a wire it would pick. A node stays
+ * typing, a button a click would open a menu from, a reset a click would put a node's
+ * settings back with, or a wire it would pick. A node stays
  * lit while it moves and a slider while it slides, and while a wire is pulled the input
  * dot it would go into is lit instead. Over the open menu it is the mode there that is
  * lit, and nothing underneath. */
@@ -462,9 +532,9 @@ static void update_lit(Viewer *v)
     int row = !v->drag_button && v->ptr_inside ? menu_at(v, v->ptr_x, v->ptr_y) : -1;
     if (v->drag == DRAG_NODE) {
         lit = v->drag_node;
-    } else if (v->drag == DRAG_STRENGTH) {
+    } else if (v->drag == DRAG_SLIDER) {
         lit = v->drag_node;
-        port = SLIDER;
+        port = SLIDER - v->drag_slider;
     } else if (v->drag == DRAG_WIRE) {
         lit = node_at(v, v->ptr_x, v->ptr_y, &port);
         /* A wire goes into an input, and not one that would lead back to where it began. */
@@ -472,7 +542,7 @@ static void update_lit(Viewer *v)
             lit = NULL;
     } else if (!v->drag_button && v->ptr_inside && row < 0) {
         lit = node_at(v, v->ptr_x, v->ptr_y, &port);
-        if (port != OUTPUT && port != SLIDER && port != FIGURE && port != MENU)
+        if (port >= 0 && port != OUTPUT)
             port = BODY; /* a drag from an input dot moves the node */
         if (!lit)
             hot = wire_at(v, v->ptr_x, v->ptr_y);
@@ -528,6 +598,140 @@ static cairo_surface_t *mix(cairo_surface_t *a, cairo_surface_t *b, Mode mode, i
     return out;
 }
 
+/* The adjusting of an image's colours, as each row of it needs: where the image and what
+ * is made of it are, and what the settings make of each value a colour can have. */
+typedef struct {
+    const guchar *from;
+    guchar *to;
+    int stride, w;
+    guchar toned[256];     /* a value after brightness and contrast */
+    gboolean saturated;    /* whether saturation does anything after those... */
+    int spread[256];       /* ...which is to take a value this far, in 25600ths... */
+    int grey[3][256];      /* ...less this for each of the red, green and blue beside it */
+} Adjustment;
+
+/* Some of the rows of an image, for one thread to adjust. */
+typedef struct {
+    const Adjustment *adjustment;
+    int top, bottom;
+} Band;
+
+/* Each colour value there can be without the alpha that it is stored multiplied by. */
+static guchar straight[256][256];
+
+static gpointer adjust_band(gpointer data)
+{
+    const Band *band = data;
+    const Adjustment *a = band->adjustment;
+    for (int y = band->top; y < band->bottom; y++) {
+        const guint32 *from = (const guint32 *)(a->from + (gsize)y * a->stride);
+        guint32 *to = (guint32 *)(a->to + (gsize)y * a->stride);
+        for (int x = 0; x < a->w; x++) {
+            int alpha = from[x] >> 24;
+            int r = from[x] >> 16 & 0xff, g = from[x] >> 8 & 0xff, b = from[x] & 0xff;
+            /* Colours are adjusted as they are without their alpha. Where there is
+             * nothing there is nothing to adjust. */
+            if (alpha == 0) {
+                to[x] = from[x];
+                continue;
+            }
+            if (alpha < 255) {
+                r = straight[alpha][r];
+                g = straight[alpha][g];
+                b = straight[alpha][b];
+            }
+            if (a->saturated) {
+                int grey = a->grey[0][r] + a->grey[1][g] + a->grey[2][b];
+                r = CLAMP((a->spread[r] - grey) / 25600, 0, 255);
+                g = CLAMP((a->spread[g] - grey) / 25600, 0, 255);
+                b = CLAMP((a->spread[b] - grey) / 25600, 0, 255);
+            } else {
+                r = a->toned[r];
+                g = a->toned[g];
+                b = a->toned[b];
+            }
+            if (alpha < 255) {
+                r = (r * alpha + 127) / 255;
+                g = (g * alpha + 127) / 255;
+                b = (b * alpha + 127) / 255;
+            }
+            to[x] = (guint32)alpha << 24 | r << 16 | g << 8 | b;
+        }
+    }
+    return NULL;
+}
+
+/* A new image that is another with its colours adjusted, each setting from as far below
+ * nothing as it goes to as far above. NULL stands for nothing at all, and stays so.
+ *
+ * Brightness takes every colour value that share of the way to white, or to black if it
+ * is below nothing. Contrast then takes each value 100 / (100 - contrast) times as far
+ * from mid-grey, which puts them all at black or white once it is at the top, or if it is
+ * below nothing draws them in to (100 + contrast) / 100 times as far, which is all the
+ * way at the bottom. Saturation last takes each colour (100 + saturation) / 100 times as
+ * far from the grey that is as light as it: none at the bottom, and twice at the top.
+ *
+ * A slider calls for this at every step, so it is made quick: each setting's sums are
+ * done once for each of the 256 values rather than for each pixel, and the rows of a
+ * large image are shared out among the processors. */
+static cairo_surface_t *adjust(cairo_surface_t *in, const int setting[SETTINGS])
+{
+    int brightness = setting[BRIGHTNESS], contrast = setting[CONTRAST];
+    int saturation = setting[SATURATION];
+    if (!in || (!brightness && !contrast && !saturation))
+        return in ? cairo_surface_reference(in) : NULL;
+    int w = cairo_image_surface_get_width(in), h = cairo_image_surface_get_height(in);
+    cairo_surface_t *out = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+    if (cairo_surface_status(out) != CAIRO_STATUS_SUCCESS) {
+        cairo_surface_destroy(out);
+        return NULL;
+    }
+    if (!straight[255][255])
+        for (int alpha = 1; alpha < 256; alpha++)
+            for (int value = 0; value < 256; value++)
+                straight[alpha][value] = MIN((value * 255 + alpha / 2) / alpha, 255);
+
+    Adjustment adjustment = { .from = cairo_image_surface_get_data(in),
+                              .to = cairo_image_surface_get_data(out),
+                              .stride = cairo_image_surface_get_stride(in),
+                              .w = w,
+                              .saturated = saturation != 0 };
+    /* How light a colour is goes mostly by its green and least by its blue, in 256ths. */
+    static const int weights[3] = { 54, 183, 19 };
+    for (int value = 0; value < 256; value++) {
+        /* Whole numbers of hundredths of a value, about a mid-grey of 127.5. */
+        int lit = brightness < 0 ? value * (100 + brightness)
+                                 : value * 100 + (255 - value) * brightness;
+        int away = lit - 12750;
+        int times = contrast < 0 ? 100 + contrast : 100, over = contrast < 0 ? 100 : 100 - contrast;
+        int toned = away < 0 ? 0 : away > 0 ? 255 : 128;
+        if (over)
+            toned = CLAMP((2 * (12750 * over + away * times) + 100 * over) / (200 * over), 0, 255);
+        adjustment.toned[value] = toned;
+        adjustment.spread[value] = toned * 256 * (100 + saturation) + 12800;
+        for (int i = 0; i < 3; i++)
+            adjustment.grey[i][value] = weights[i] * toned * saturation;
+    }
+
+    Band bands[MAX_BANDS];
+    GThread *threads[MAX_BANDS];
+    int count = CLAMP((gint64)w * h / BAND_PIXELS, 1, MIN((int)g_get_num_processors(), MAX_BANDS));
+    for (int i = 0; i < count; i++) {
+        bands[i] = (Band){ &adjustment, (gint64)h * i / count, (gint64)h * (i + 1) / count };
+        /* The last band is this thread's own, as is any that gets no thread. */
+        threads[i] = NULL;
+        if (i < count - 1)
+            threads[i] = g_thread_try_new("adjust", adjust_band, &bands[i], NULL);
+        if (!threads[i])
+            adjust_band(&bands[i]);
+    }
+    for (int i = 0; i < count; i++)
+        if (threads[i])
+            g_thread_join(threads[i]);
+    cairo_surface_mark_dirty(out);
+    return out;
+}
+
 /* What a node puts out, or NULL for nothing. It is worked out once however many inputs
  * it feeds, and belongs to the node. */
 static cairo_surface_t *output_of(Viewer *v, Node *node)
@@ -541,44 +745,91 @@ static cairo_surface_t *output_of(Viewer *v, Node *node)
         else if (node->kind == KIND_BLEND)
             node->out = mix(output_of(v, node->in[0]), output_of(v, node->in[1]), node->mode,
                             node->strength);
+        else if (node->kind == KIND_COLOUR)
+            node->out = adjust(output_of(v, node->in[0]), node->setting);
     }
     return node->out;
 }
 
+/* Forget what a node puts out, if it has been worked out. */
+static void forget_output(Node *node)
+{
+    g_clear_pointer(&node->out, cairo_surface_destroy);
+    node->worked_out = FALSE;
+}
+
 /* Work out what the canvas shows: what goes into the uppermost preview node that has a
- * wire into it, or the image itself when there is none. For after any change to the nodes
- * that could alter that. */
+ * wire into it, or the image itself when there is none. For after a preview node gains
+ * or loses its place or its wire; node_changed is for a change to what a node puts out. */
 static void update_shown(Viewer *v)
 {
     cairo_surface_t *shown = v->image;
-    for (guint i = v->nodes->len; i-- > 0;) {
+    Node *source = NULL;
+    for (guint i = v->nodes->len; i-- > 0 && !source;) {
         Node *node = g_ptr_array_index(v->nodes, i);
-        if (node->kind == KIND_PREVIEW && node->in[0]) {
-            shown = output_of(v, node->in[0]);
-            break;
-        }
+        if (node->kind == KIND_PREVIEW)
+            source = node->in[0];
     }
+    if (source)
+        shown = output_of(v, source);
     if (shown)
         cairo_surface_reference(shown);
+    /* What the nodes on the way there put out stays worked out for the next change, and
+     * what any others did is not worth its memory. */
     for (guint i = 0; i < v->nodes->len; i++) {
         Node *node = g_ptr_array_index(v->nodes, i);
-        g_clear_pointer(&node->out, cairo_surface_destroy);
-        node->worked_out = FALSE;
+        if (!source || !feeds(node, source))
+            forget_output(node);
     }
     g_clear_pointer(&v->shown, cairo_surface_destroy);
     v->shown = shown;
     gtk_widget_queue_draw(v->area);
 }
 
+/* Forget what a node puts out and what the nodes it feeds do, none of which holds good
+ * any longer. What the rest put out still does. */
+static void outdate(Viewer *v, Node *node)
+{
+    for (guint i = 0; i < v->nodes->len; i++) {
+        Node *other = g_ptr_array_index(v->nodes, i);
+        if (feeds(node, other))
+            forget_output(other);
+    }
+}
+
+/* Work out again what the canvas shows after a change to what a node puts out: to one
+ * of its settings, or to what is wired into it. */
+static void node_changed(Viewer *v, Node *node)
+{
+    outdate(v, node);
+    update_shown(v);
+}
+
 /* Put the slider that is held where the pointer is along it. */
 static void slide(Viewer *v)
 {
     double x, y;
+    int least, most;
+    int *value = slider_value(v->drag_node, v->drag_slider, &least, &most);
     node_corner(v, v->drag_node, &x, &y);
-    int strength = (int)round(CLAMP(v->ptr_x - x - SLIDER_X, 0, SLIDER_W) * 100 / SLIDER_W);
-    if (strength != v->drag_node->strength) {
-        v->drag_node->strength = strength;
-        update_shown(v);
+    double along = CLAMP(v->ptr_x - x - SLIDER_X, 0, SLIDER_W);
+    int slid = least + (int)round(along * (most - least) / SLIDER_W);
+    if (slid != *value) {
+        *value = slid;
+        node_changed(v, v->drag_node);
+    }
+}
+
+/* Take the slider that the arrow keys nudge so many steps up, or down if that is less
+ * than none, as far as it goes: a step is as much as sliding it by a pixel. */
+static void nudge(Viewer *v, int steps)
+{
+    int least, most;
+    int *value = slider_value(v->keyed, v->keyed_slider, &least, &most);
+    int nudged = CLAMP(*value + steps * (most - least) / SLIDER_W, least, most);
+    if (nudged != *value) {
+        *value = nudged;
+        node_changed(v, v->keyed);
     }
 }
 
@@ -603,7 +854,7 @@ static void stop_typing(Viewer *v, gboolean keep)
     gtk_widget_queue_draw(v->area);
     if (keep && v->typed[0] && strength != node->strength) {
         node->strength = strength;
-        update_shown(v);
+        node_changed(v, node);
     }
 }
 
@@ -651,7 +902,7 @@ static void view_changed(Viewer *v)
     v->zooming = FALSE;
     if (v->drag == DRAG_NODE) {
         carry_node(v);
-    } else if (v->drag == DRAG_STRENGTH) {
+    } else if (v->drag == DRAG_SLIDER) {
         slide(v); /* the node has moved under the pointer */
     } else if (v->drag == DRAG_VIEW) {
         /* Pick the image up from wherever it now is, so that after an edge has stopped it,
@@ -720,7 +971,7 @@ static void set_colour(cairo_t *cr, guint32 rgb)
 }
 
 /* The picture that tells a kind of node from the others, centred on (x, y): the image
- * itself, two overlapping discs for blending, or an eye. */
+ * itself, two overlapping discs for blending, a disc in three colours, or an eye. */
 static void draw_icon(Viewer *v, cairo_t *cr, Kind kind, double x, double y)
 {
     if (kind == KIND_IMAGE) {
@@ -740,6 +991,16 @@ static void draw_icon(Viewer *v, cairo_t *cr, Kind kind, double x, double y)
         cairo_arc(cr, x + 4, y, 7, 0, 2 * G_PI);
         cairo_set_source_rgba(cr, 0.29, 0.61, 0.91, 0.8);
         cairo_fill(cr);
+    } else if (kind == KIND_COLOUR) {
+        static const guint32 thirds[3] = { 0xe8734a, 0x4a9be8, 0x6cc070 };
+        for (int i = 0; i < 3; i++) {
+            double from = -G_PI_2 + i * 2 * G_PI / 3;
+            cairo_move_to(cr, x, y);
+            cairo_arc(cr, x, y, 8, from, from + 2 * G_PI / 3);
+            cairo_close_path(cr);
+            set_colour(cr, thirds[i]);
+            cairo_fill(cr);
+        }
     } else {
         cairo_move_to(cr, x - 11, y);
         cairo_curve_to(cr, x - 5, y - 9, x + 5, y - 9, x + 11, y);
@@ -752,21 +1013,46 @@ static void draw_icon(Viewer *v, cairo_t *cr, Kind kind, double x, double y)
     }
 }
 
+/* A slider whose track starts at (x, y), with its knob so far along and the track filled
+ * in between there and where the knob is when the slider is set to nothing. A ring goes
+ * round the knob of the one that the arrow keys nudge. */
+static void draw_slider(cairo_t *cr, double x, double y, double along, double nothing,
+                        gboolean lit, gboolean keyed)
+{
+    set_colour(cr, 0x1c1d20);
+    cairo_rectangle(cr, x, y - 1, SLIDER_W, 2);
+    cairo_fill(cr);
+    set_colour(cr, 0xaeb4bf);
+    cairo_rectangle(cr, x + MIN(along, nothing), y - 1, fabs(along - nothing), 2);
+    cairo_fill(cr);
+    cairo_arc(cr, x + along, y, 3.5, 0, 2 * G_PI);
+    set_colour(cr, lit ? COLOUR_PICKED : 0xececec);
+    cairo_fill_preserve(cr);
+    set_colour(cr, 0x1c1d20);
+    cairo_stroke(cr);
+    if (keyed) {
+        cairo_arc(cr, x + along, y, 5.5, 0, 2 * G_PI);
+        set_colour(cr, COLOUR_PICKED);
+        cairo_stroke(cr);
+    }
+}
+
 /* A node with its top-left corner at (x, y) in the coordinates of widget: one placed on
  * the canvas, or else the palette's, which shows its kind where a placed blend node shows
  * its mode and the button for the menu of them. One part of it may be lit: lit_port is a
- * dot's number, SLIDER, FIGURE or MENU, or BODY for none. If its strength is being typed,
- * it shows the digits typed so far instead. */
+ * dot's number, one of its sliders, FIGURE, MENU or RESET, or BODY for none. If its
+ * strength is being typed, it shows the digits typed so far instead. */
 static void draw_node(Viewer *v, cairo_t *cr, GtkWidget *widget, const Node *node,
                       gboolean placed, double x, double y, Look look, int lit_port,
                       double alpha)
 {
+    int keyed = node == v->keyed ? v->keyed_slider : -1;
     static const guint32 outlines[LOOKS] = { 0x7a808a, COLOUR_LIT, COLOUR_PICKED };
     Kind kind = node->kind;
     gboolean typing = node == v->typing, moded = placed && kind == KIND_BLEND;
-    double r = NODE_RADIUS, l = x + 0.5, t = y + 0.5, w = NODE_W - 1, h = NODE_H - 1;
-    /* A blend node's name moves up to make room for the slider underneath. */
-    double row = y + (kind == KIND_BLEND ? 15 : NODE_H / 2.0);
+    double r = NODE_RADIUS, l = x + 0.5, t = y + 0.5, w = NODE_W - 1, h = kinds[kind].height - 1;
+    /* A node's name moves up to make room for any sliders underneath. */
+    double row = y + (kinds[kind].sliders ? 15 : NODE_H / 2.0);
 
     cairo_push_group(cr);
     cairo_new_sub_path(cr);
@@ -846,18 +1132,50 @@ static void draw_node(Viewer *v, cairo_t *cr, GtkWidget *widget, const Node *nod
         pango_cairo_show_layout(cr, label);
 
         /* ...and as a knob along the track, the part behind it filled in. */
-        double knob = x + SLIDER_X + strength * SLIDER_W / 100.0;
-        set_colour(cr, 0x1c1d20);
-        cairo_rectangle(cr, x + SLIDER_X, y + SLIDER_Y - 1, SLIDER_W, 2);
-        cairo_fill(cr);
-        set_colour(cr, 0xaeb4bf);
-        cairo_rectangle(cr, x + SLIDER_X, y + SLIDER_Y - 1, knob - x - SLIDER_X, 2);
-        cairo_fill(cr);
-        cairo_arc(cr, knob, y + SLIDER_Y, 3.5, 0, 2 * G_PI);
-        set_colour(cr, lit_port == SLIDER ? COLOUR_PICKED : 0xececec);
-        cairo_fill_preserve(cr);
-        set_colour(cr, 0x1c1d20);
-        cairo_stroke(cr);
+        draw_slider(cr, x + SLIDER_X, y + SLIDER_Y, strength * SLIDER_W / 100.0, 0,
+                    lit_port == SLIDER, keyed == 0);
+    }
+
+    if (kind == KIND_COLOUR) {
+        /* The reset, at the far end from the name: faint while there is nothing for it to
+         * put back, and in a box when a click would use it. */
+        pango_layout_set_markup(label, "<small>Reset</small>", -1);
+        pango_layout_get_pixel_size(label, &label_w, &label_h);
+        if (lit_port == RESET) {
+            cairo_rectangle(cr, x + FIGURE_X + 0.5, y + FIGURE_Y + 0.5, FIGURE_W - 1, FIGURE_H - 1);
+            set_colour(cr, 0x1c1d20);
+            cairo_fill_preserve(cr);
+            set_colour(cr, 0x7a808a);
+            cairo_stroke(cr);
+        }
+        set_colour(cr, lit_port == RESET ? COLOUR_LIT : is_set(node) ? 0xb4b8c0 : 0x6b7079);
+        cairo_move_to(cr, x + FIGURE_X + (FIGURE_W - label_w) / 2.0, row - label_h / 2.0);
+        pango_cairo_show_layout(cr, label);
+    }
+
+    for (int i = 0; kind == KIND_COLOUR && i < SETTINGS; i++) {
+        /* Each setting is named above its slider, with how far up or down it is set at
+         * the other end. The knob is in the middle of the track for not at all. */
+        int set = node->setting[i];
+        double track = y + slider_y(kind, i);
+        gboolean lit = lit_port == SLIDER - i;
+        char *text = g_strdup_printf("<small>%s</small>", settings[i]);
+        pango_layout_set_markup(label, text, -1);
+        g_free(text);
+        pango_layout_get_pixel_size(label, NULL, &label_h);
+        set_colour(cr, 0xb4b8c0);
+        cairo_move_to(cr, x + SLIDER_X, track - 11 - label_h / 2.0);
+        pango_cairo_show_layout(cr, label);
+        const char *sign = set > 0 ? "+" : set < 0 ? "\u2212" : "";
+        text = g_strdup_printf("<small>%s%d</small>", sign, abs(set));
+        pango_layout_set_markup(label, text, -1);
+        g_free(text);
+        pango_layout_get_pixel_size(label, &label_w, &label_h);
+        set_colour(cr, lit ? COLOUR_LIT : 0xb4b8c0);
+        cairo_move_to(cr, x + SLIDER_X + SLIDER_W - label_w, track - 11 - label_h / 2.0);
+        pango_cairo_show_layout(cr, label);
+        draw_slider(cr, x + SLIDER_X, track, (set + SETTING_MAX) * SLIDER_W / (2.0 * SETTING_MAX),
+                    SLIDER_W / 2.0, lit, keyed == i);
     }
     g_object_unref(label);
 
@@ -1044,10 +1362,17 @@ static void raise_node(Viewer *v, Node *node)
         update_shown(v);
 }
 
+static void free_node(gpointer data)
+{
+    forget_output(data);
+    g_free(data);
+}
+
 /* Take a node off the canvas, along with the wires into it and out of it. */
 static void remove_node(Viewer *v, Node *node)
 {
     gboolean dragged = node == v->drag_node;
+    outdate(v, node);
     for (guint i = 0; i < v->nodes->len; i++) {
         Node *other = g_ptr_array_index(v->nodes, i);
         for (int port = 0; port < NODE_INPUTS; port++)
@@ -1056,6 +1381,8 @@ static void remove_node(Viewer *v, Node *node)
     }
     if (v->picked_node == node)
         v->picked_node = NULL;
+    if (v->keyed == node)
+        v->keyed = NULL;
     if (v->typing == node)
         v->typing = NULL;
     if (v->menu == node)
@@ -1122,8 +1449,9 @@ static gboolean on_draw(GtkWidget *area, cairo_t *cr, Viewer *v)
     /* The wire being pulled out ends at the pointer, or in the input it would go into. It
      * passes over the nodes, but not over the dots at its ends. */
     if (v->drag == DRAG_WIRE) {
-        double x0, y0, x1 = v->ptr_x, y1 = v->ptr_y, x, top = y1, bottom = y1;
+        double x0, y0, x1 = v->ptr_x, y1 = v->ptr_y, x, top = y1, bottom = y1, top0;
         port_centre(v, v->drag_node, OUTPUT, &x0, &y0);
+        node_corner(v, v->drag_node, &x, &top0);
         cairo_save(cr);
         cairo_rectangle(cr, 0, 0, v->view_w, v->view_h);
         cairo_new_sub_path(cr);
@@ -1131,14 +1459,15 @@ static gboolean on_draw(GtkWidget *area, cairo_t *cr, Viewer *v)
         if (v->lit) {
             port_centre(v, v->lit, v->lit_port, &x1, &y1);
             node_corner(v, v->lit, &x, &top);
-            bottom = top + NODE_H;
+            bottom = top + kinds[v->lit->kind].height;
             cairo_new_sub_path(cr);
             cairo_arc(cr, x1, y1, PORT_R, 0, 2 * G_PI);
         }
         cairo_set_fill_rule(cr, CAIRO_FILL_RULE_EVEN_ODD);
         cairo_clip(cr);
         for (int edges = 1; edges >= 0; edges--) {
-            wire_path(cr, x0, y0, x1, y1, top, bottom);
+            wire_path(cr, x0, y0, top0, top0 + kinds[v->drag_node->kind].height, x1, y1, top,
+                      bottom);
             stroke_wires(cr, LOOK_PLAIN, edges);
         }
         cairo_restore(cr);
@@ -1215,7 +1544,7 @@ static gboolean on_button_press(GtkWidget *area, GdkEventButton *e, Viewer *v)
     if (mode >= 0) {
         if (mode != (int)menu->mode) {
             menu->mode = mode;
-            update_shown(v);
+            node_changed(v, menu);
         }
         v->mode_picked = TRUE;
         v->mode_time = e->time;
@@ -1237,13 +1566,15 @@ static gboolean on_button_press(GtkWidget *area, GdkEventButton *e, Viewer *v)
     /* The left button on a node's output dot pulls a wire out of it. Anywhere else on a
      * node it picks that node, and slides its slider or else moves it, held by the spot
      * that was pressed. On a wire it picks that wire. Whatever was picked before no longer
-     * is. Let go again without a drag, a press on a node's strength starts typing it, and
-     * one on the button for its menu opens that, unless it was open. */
+     * is. Let go again without a drag, a press on a node's strength starts typing it, one
+     * on the button for its menu opens that, unless it was open, and one on its reset
+     * puts its settings back to nothing. */
     int part;
     Node *node = e->button == GDK_BUTTON_PRIMARY ? node_at(v, e->x, e->y, &part) : NULL;
     if (e->button == GDK_BUTTON_PRIMARY) {
         v->picked = node ? (Wire){ NULL, 0 } : wire_at(v, e->x, e->y);
         v->picked_node = node && part != OUTPUT ? node : NULL;
+        v->keyed = NULL;
         if (v->picked.node)
             v->drag = DRAG_PICK;
     }
@@ -1262,9 +1593,12 @@ static gboolean on_button_press(GtkWidget *area, GdkEventButton *e, Viewer *v)
         v->node_dy = e->y - y;
         v->press_part = part;
         v->menu_shut = menu == node;
-        if (part == SLIDER) {
-            v->drag = DRAG_STRENGTH;
-            v->from_strength = node->strength;
+        if (slider_of(part) >= 0) {
+            int least, most;
+            v->drag = DRAG_SLIDER;
+            v->drag_slider = v->keyed_slider = slider_of(part);
+            v->keyed = node;
+            v->from_value = *slider_value(node, v->drag_slider, &least, &most);
             slide(v);
         }
     }
@@ -1287,7 +1621,7 @@ static void pointer_moved(Viewer *v, double x, double y)
         carry_node(v);
         return;
     }
-    if (v->drag == DRAG_STRENGTH) {
+    if (v->drag == DRAG_SLIDER) {
         slide(v);
         return;
     }
@@ -1327,12 +1661,16 @@ static gboolean on_button_release(GtkWidget *area, GdkEventButton *e, Viewer *v)
         /* Let go on an input, the wire stays in it, in place of any that was there. */
         if (v->drag == DRAG_WIRE && v->lit) {
             v->lit->in[v->lit_port] = v->drag_node;
-            update_shown(v);
+            node_changed(v, v->lit);
         }
         if (v->drag == DRAG_NODE && v->press_part == FIGURE && !v->moved)
             start_typing(v, v->drag_node);
         if (v->drag == DRAG_NODE && v->press_part == MENU && !v->moved && !v->menu_shut)
             v->menu = v->drag_node;
+        if (v->drag == DRAG_NODE && v->press_part == RESET && !v->moved) {
+            memset(v->drag_node->setting, 0, sizeof v->drag_node->setting);
+            node_changed(v, v->drag_node);
+        }
         gtk_widget_queue_draw(area);
         end_drag(v);
     }
@@ -1369,14 +1707,17 @@ static gboolean on_scroll(GtkWidget *area, GdkEventScroll *e, Viewer *v)
 /* Where the palette shows its node of some kind: one below another. */
 static double item_y(int kind)
 {
-    return ITEM_Y + kind * (NODE_H + ITEM_GAP);
+    double y = ITEM_Y;
+    for (int above = 0; above < kind; above++)
+        y += kinds[above].height + ITEM_GAP;
+    return y;
 }
 
 /* The kind of the palette's node at (x, y), or -1. */
 static int item_at(double x, double y)
 {
     for (int kind = 0; kind < KINDS; kind++)
-        if (in_node(x - ITEM_X, y - item_y(kind)))
+        if (in_node(kind, x - ITEM_X, y - item_y(kind)))
             return kind;
     return -1;
 }
@@ -1520,32 +1861,52 @@ static gboolean on_key_press(GtkWidget *window, GdkEventKey *e, Viewer *v)
             v->menu = NULL;
             gtk_widget_queue_draw(v->area);
             update_lit(v);
-        } else if (v->drag == DRAG_NODE || v->drag == DRAG_WIRE || v->drag == DRAG_STRENGTH) {
+        } else if (v->drag == DRAG_NODE || v->drag == DRAG_WIRE || v->drag == DRAG_SLIDER) {
             if (v->drag == DRAG_NODE) {
                 v->drag_node->x = v->from_x;
                 v->drag_node->y = v->from_y;
-            } else if (v->drag == DRAG_STRENGTH) {
-                v->drag_node->strength = v->from_strength;
-                update_shown(v);
+            } else if (v->drag == DRAG_SLIDER) {
+                int least, most;
+                *slider_value(v->drag_node, v->drag_slider, &least, &most) = v->from_value;
+                node_changed(v, v->drag_node);
             }
             gtk_widget_queue_draw(v->area);
             end_drag(v);
         } else if (v->picked.node || v->picked_node) {
             v->picked.node = NULL;
             v->picked_node = NULL;
+            v->keyed = NULL;
             gtk_widget_queue_draw(v->area);
         } else {
             return FALSE;
         }
         return TRUE;
+    case GDK_KEY_Left:
+    case GDK_KEY_KP_Left:
+    case GDK_KEY_Down:
+    case GDK_KEY_KP_Down:
+    case GDK_KEY_Right:
+    case GDK_KEY_KP_Right:
+    case GDK_KEY_Up:
+    case GDK_KEY_KP_Up: {
+        /* Nudges the slider that the node was picked by one step: up for right and up,
+         * down for left and down. One that is being slid stays with the pointer. */
+        gboolean up = e->keyval == GDK_KEY_Right || e->keyval == GDK_KEY_KP_Right ||
+                      e->keyval == GDK_KEY_Up || e->keyval == GDK_KEY_KP_Up;
+        if (!v->keyed)
+            return FALSE;
+        if (v->drag != DRAG_SLIDER)
+            nudge(v, up ? 1 : -1);
+        return TRUE;
+    }
     case GDK_KEY_Delete:
     case GDK_KEY_KP_Delete:
     case GDK_KEY_BackSpace:
         /* Removes the wire or the node that is picked. */
         if (v->picked.node) {
             v->picked.node->in[v->picked.port] = NULL;
+            node_changed(v, v->picked.node);
             v->picked.node = NULL;
-            update_shown(v);
             update_lit(v);
         } else if (v->picked_node) {
             remove_node(v, v->picked_node);
@@ -1625,7 +1986,7 @@ int main(int argc, char **argv)
     v.shown = cairo_surface_reference(v.image);
     v.name = g_path_get_basename(argv[1]);
     v.zoom = 1;
-    v.nodes = g_ptr_array_new_with_free_func(g_free);
+    v.nodes = g_ptr_array_new_with_free_func(free_node);
     v.lit_port = BODY;
     v.menu_row = -1;
     v.item_hover = -1;

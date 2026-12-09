@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from fractions import Fraction
 
 import gi
 
@@ -25,8 +26,9 @@ IMAGE_W, IMAGE_H = 144, 96
 ZOOM_STEP = 1.2
 PALETTE_W = 152
 ITEM_X = 16 - PALETTE_W  # the palette's nodes, in canvas coordinates...
-IMAGE_Y, ITEM_Y, PREVIEW_Y = 44, 96, 148  # ...of which the Blend node is the one most checks use
+IMAGE_Y, ITEM_Y, COLOR_Y, PREVIEW_Y = 44, 96, 148, 264  # ...of which the Blend node is the one most checks use
 NODE_W, NODE_H, NODE_RADIUS = 120, 40, 6
+COLOR_H = 104  # a Color node is taller than the others, to hold its three sliders
 NODE_EDGE = bytes((0x7A, 0x80, 0x8A))  # outline of a node on the canvas
 NODE_LIT = bytes((0xFF, 0xFF, 0xFF))  # its outline under the pointer
 NODE_PICKED = bytes((0xFF, 0xD1, 0x66))  # its outline once pressed, when Delete would remove it
@@ -36,7 +38,9 @@ OUTPUT = 2  # the number of a node's output dot, after its two inputs
 DOT = bytes((0xAE, 0xB4, 0xBF))
 DOT_LIT = bytes((0xFF, 0xD1, 0x66))  # a dot that a wire would come out of or go into
 SLIDER_X, SLIDER_Y = 10, 32  # where the track of a Blend node's slider starts, a pixel a percent
-KNOB = bytes((0xEC, 0xEC, 0xEC))  # the knob on that track
+SETTING_Y, SETTING_ROW = 47, 24  # the track of a Color node's first slider, and how far down the next is
+SETTINGS = ("brightness", "contrast", "saturation")  # what those sliders set, from the top
+KNOB = bytes((0xEC, 0xEC, 0xEC))  # the knob on a slider's track
 KNOB_LIT = DOT_LIT  # the knob under the pointer or in its grip
 FIGURE_X, FIGURE_Y = 77, 7  # the corner of the box that a Blend node's strength is typed into
 BUTTON = (69, 15)  # the middle of the button that opens a Blend node's menu of modes
@@ -146,9 +150,10 @@ def changed_bounds(rows, before):
     return None if top is None else (left, top, right, bottom)
 
 
-def outlines(rows, colour, width=1):
-    """Top-left corners of the nodes that show in full and whose outlines are of one colour
-    and exactly so many pixels wide. The corner is that of the middle of the outline."""
+def outlines(rows, colour, width=1, height=NODE_H):
+    """Top-left corners of the nodes of one height that show in full and whose outlines are
+    of one colour and exactly so many pixels wide. The corner is that of the middle of the
+    outline."""
     w, h = len(rows[0]) // 3, len(rows)
     straight = NODE_W - 2 * NODE_RADIUS
     half = width // 2
@@ -165,7 +170,7 @@ def outlines(rows, colour, width=1):
         )
 
     found = []
-    for top in range(h - NODE_H - width + 2):
+    for top in range(h - height - width + 2):
         y = top + half
         at = 0
         while (at := rows[top].find(colour, at)) >= 0:
@@ -180,34 +185,36 @@ def outlines(rows, colour, width=1):
             if abs(end - start - straight) > 2 or edge(start + 2, top + width):
                 continue
             run = range(start + 2, end - 2)
-            rows_down = [top + i + j for i in range(width) for j in (0, NODE_H - 1)]
+            rows_down = [top + i + j for i in range(width) for j in (0, height - 1)]
             if not all(edge(x, row) for x in run for row in rows_down):
                 continue
             # The dots leave the top of the right edge bare, and of the left edge either the
             # middle or, on a node with one input, the parts above and below it.
             for x in range(max(start - NODE_RADIUS - 2, 0), min(start, w - NODE_W + 1)):
-                bare = side(x, y + NODE_H // 2) or (side(x, y + 8) and side(x, y + NODE_H - 8))
+                bare = side(x, y + height // 2) or (side(x, y + 8) and side(x, y + height - 8))
                 if bare and side(x + NODE_W - 1, y + NODE_RADIUS + 2):
                     found.append((x, y))
     return found
 
 
-def nodes_shown(rows):
-    """Top-left corners, in order, of the nodes that nothing hides any of."""
-    return sorted(outlines(rows, NODE_EDGE) + outlines(rows, NODE_LIT) + picked_shown(rows))
+def nodes_shown(rows, height=NODE_H):
+    """Top-left corners, in order, of the nodes that nothing hides any of: those as tall as
+    all but a Color node are, unless told otherwise."""
+    plain = outlines(rows, NODE_EDGE, height=height) + outlines(rows, NODE_LIT, height=height)
+    return sorted(plain + picked_shown(rows, height))
 
 
-def lit_shown(rows):
+def lit_shown(rows, height=NODE_H):
     """The same for the nodes that are lit."""
-    return outlines(rows, NODE_LIT)
+    return outlines(rows, NODE_LIT, height=height)
 
 
-def picked_shown(rows):
+def picked_shown(rows, height=NODE_H):
     """The same for the nodes that are picked, which have a bolder outline."""
-    return outlines(rows, NODE_PICKED, PICKED_W)
+    return outlines(rows, NODE_PICKED, PICKED_W, height)
 
 
-def node_box(corner, picked=False, flags=False):
+def node_box(corner, picked=False, flags=False, height=NODE_H):
     """Rectangle (left, top, right, bottom) that the node at a corner is drawn in, dots and all,
     and with the flags on its inputs if it is a Blend node on the canvas."""
     grown = FLAG_REACH if flags else PICKED_W // 2 if picked else 0
@@ -215,16 +222,16 @@ def node_box(corner, picked=False, flags=False):
         corner[0] - PORT_R,
         corner[1] - grown,
         corner[0] + NODE_W + PORT_R,
-        corner[1] + NODE_H + grown,
+        corner[1] + height + grown,
     )
 
 
-def dot(corner, port, inputs=2):
+def dot(corner, port, inputs=2, height=NODE_H):
     """The pixel at the centre of one of the dots of the node at a corner, which is a Blend
     node, with two inputs, unless told otherwise."""
     if port == OUTPUT:
-        return (corner[0] + NODE_W, corner[1] + NODE_H // 2)
-    return (corner[0], corner[1] + NODE_H // 2 - 8 * (inputs - 1) + 16 * port)
+        return (corner[0] + NODE_W, corner[1] + height // 2)
+    return (corner[0], corner[1] + height // 2 - 8 * (inputs - 1) + 16 * port)
 
 
 def dot_colour(rows, corner, port):
@@ -234,11 +241,11 @@ def dot_colour(rows, corner, port):
     return rows[y + 1][x * 3 : x * 3 + 3]
 
 
-def wire_from(rows, corner):
+def wire_from(rows, corner, height=NODE_H):
     """The pixels of the wires that leave the output dot of the node at a corner: everything
     light that is joined to what is light just right of the dot."""
     w, h = len(rows[0]) // 3, len(rows)
-    x0, y0 = dot(corner, OUTPUT)
+    x0, y0 = dot(corner, OUTPUT, height=height)
 
     def light(x, y):
         return 0 <= x < w and 0 <= y < h and max(rows[y][x * 3 : x * 3 + 3]) >= 150
@@ -275,10 +282,10 @@ def wire_look(rows, point):
     return "plain" if min(r, g, b) >= 0xC0 else None
 
 
-def wire_into(rows, corner, port, inputs=2):
+def wire_into(rows, corner, port, inputs=2, height=NODE_H):
     """Whether a wire arrives at an input dot of the node at a corner: something light just
     left of the dot."""
-    x0, y0 = dot(corner, port, inputs)
+    x0, y0 = dot(corner, port, inputs, height)
     around = [(x, y) for x in range(max(x0 - 9, 0), x0 - 2) for y in range(y0 - 9, y0 + 10)]
     return any(
         6 <= math.hypot(x - x0, y - y0) <= 9 and max(rows[y][x * 3 : x * 3 + 3]) >= 150 for x, y in around
@@ -1183,14 +1190,30 @@ def flag_widths(rows, corner):
     )
 
 
-def knob(rows, corner):
-    """The strength, in percent, that the slider of the Blend node at a corner is drawn at,
-    and whether its knob is lit."""
-    row = rows[corner[1] + SLIDER_Y]
+def knob(rows, corner, y=SLIDER_Y):
+    """How many pixels along its track the knob is on a slider of the node at a corner, and
+    whether it is lit. On the slider of a Blend node, that is its strength in percent."""
+    row = rows[corner[1] + y]
     colours = {x: row[x * 3 : x * 3 + 3] for x in range(corner[0] + 4, corner[0] + NODE_W - 4)}
     found = [x for x, colour in colours.items() if colour in (KNOB, KNOB_LIT)]
     assert found, "the slider has no knob"
+    # The knob is the widest stretch of its colour: a ring round it has a dark edge between.
+    runs = [[found[0]]]
+    for x in found[1:]:
+        if x == runs[-1][-1] + 1:
+            runs[-1].append(x)
+        else:
+            runs.append([x])
+    found = max(runs, key=len)
     return (found[0] + found[-1] + 1) // 2 - corner[0] - SLIDER_X, colours[found[0]] == KNOB_LIT
+
+
+def ringed(rows, corner, y=SLIDER_Y):
+    """Whether the knob on a slider of the node at a corner has a ring round it, which marks
+    the slider that the arrow keys nudge: yellow just above the knob."""
+    x = corner[0] + SLIDER_X + knob(rows, corner, y)[0]
+    r, g, b = rows[corner[1] + y - 6][x * 3 : x * 3 + 3]
+    return r >= 0xE0 and b < 0xA0
 
 
 def blend_checks(win, cursor, nodes, source, opened):
@@ -1290,10 +1313,17 @@ def blend_checks(win, cursor, nodes, source, opened):
     win.wait_for([], "after removing every node", nodes_shown)
     shows(source, "with no nodes")
 
-    # Each of the palette's three nodes shows an open hand and leaves its own kind of node.
-    for item_y in (IMAGE_Y, ITEM_Y, PREVIEW_Y):
+    # Each of the palette's four nodes shows an open hand and leaves its own kind of node.
+    for item_y in (IMAGE_Y, ITEM_Y, COLOR_Y, PREVIEW_Y):
         win.move(ITEM_X + 30, item_y + 12)
         cursor.expect("grab", "over each of the palette's nodes")
+    # The Color node is taller than the others, and the hand shows all the way down it.
+    win.move(ITEM_X + 30, COLOR_Y - 6)
+    cursor.expect_plain("between two of the palette's nodes")
+    win.move(ITEM_X + 30, COLOR_Y + COLOR_H - 6)
+    cursor.expect("grab", "at the foot of the palette's Color node")
+    win.move(ITEM_X + 30, COLOR_Y + COLOR_H + 6)
+    cursor.expect_plain("below the palette's Color node")
     place(IMAGE_Y, first)
     place(IMAGE_Y, second)
     place(PREVIEW_Y, preview)
@@ -1573,6 +1603,407 @@ def blend_checks(win, cursor, nodes, source, opened):
     remove(blend)
     win.wait_for([first, second, preview], "after removing the Blend node", nodes_shown)
     shows(source, "after removing the Blend node")
+    return first, second, preview
+
+
+def adjusted(rows, brightness=0, contrast=0, saturation=0):
+    """What a Color node makes of rows of pixels that nothing shows through, with each of
+    its settings somewhere from -100 to 100: rows of pixels."""
+    half = Fraction(1, 2)
+
+    def whole(value):
+        return min(max(math.floor(value + half), 0), 255)
+
+    def toned(value):
+        """Brightness takes a value that share of the way to white, or to black, and contrast
+        then takes it further from mid-grey, to any distance, or draws it in, all the way."""
+        white = Fraction(abs(brightness), 100) * (255 if brightness > 0 else 0)
+        away = value * Fraction(100 - abs(brightness), 100) + white - 255 * half
+        if contrast == 100:
+            return 255 if away > 0 else 0 if away < 0 else whole(255 * half)
+        times = Fraction(100, 100 - contrast) if contrast > 0 else Fraction(100 + contrast, 100)
+        return whole(255 * half + away * times)
+
+    tones = [toned(value) for value in range(256)]
+    made = {}
+
+    def pixel(colour):
+        """Saturation takes each colour further from the grey as light as it, up to twice as
+        far, or draws it in, all the way."""
+        if colour not in made:
+            r, g, b = (tones[value] for value in colour)
+            grey = Fraction(54 * r + 183 * g + 19 * b, 256)
+            times = Fraction(100 + saturation, 100)
+            made[colour] = bytes(whole(grey + (value - grey) * times) for value in (r, g, b))
+        return made[colour]
+
+    return [b"".join(pixel(row[i : i + 3]) for i in range(0, len(row), 3)) for row in rows]
+
+
+def color_checks(win, cursor, nodes, source, opened):
+    """A Color node adjusts the brightness, contrast and saturation of what is wired into it,
+    and the canvas keeps up with each of its sliders for as long as it is slid."""
+    left, top = opened[:2]
+    rest = (300, 560)  # a place on the canvas with nothing near it
+    first, second, preview = nodes
+    blend, color = (210, 100), (380, 68)
+    into = dot(preview, 0, inputs=1)
+    blank = [win.background * IMAGE_W] * IMAGE_H
+    now = dict.fromkeys(SETTINGS, 0)  # what the Color node's sliders are set to
+
+    def place(item_y, corner):
+        win.drag((ITEM_X + 30, item_y + 12), (corner[0] + 30, corner[1] + 12))
+        win.move(*rest)
+
+    def wire(start, end):
+        win.drag(start, end)
+        win.move(*rest)
+
+    def image(rows):
+        """The part of the canvas where the image is."""
+        return [row[left * 3 : (left + IMAGE_W) * 3] for row in rows[top : top + IMAGE_H]]
+
+    def shows(expected, what):
+        """Wait for the image's place to show these rows exactly."""
+        win.wait_for(True, what, lambda rows: image(rows) == expected)
+
+    def shows_through(keep, what):
+        """Wait for it to show, to within a rounding, what the Color node makes of so many
+        percent of the image, which lets the background through the rest. The node adjusts
+        the image's colours as they are before that share is taken of them."""
+        alpha = (255 * keep + 50) // 100
+        kept = [bytes((value * keep + 50) // 100 for value in row) for row in source]
+        whole = [bytes(min((value * 255 + alpha // 2) // alpha, 255) for value in row) for row in kept]
+        through = [value * (255 - alpha) / 255 for value in win.background]
+        wanted = [
+            [(value * alpha + 127) // 255 + through[i % 3] for i, value in enumerate(row)]
+            for row in adjusted(whole, **now)
+        ]
+
+        def furthest(rows):
+            pairs = zip(image(rows), wanted)
+            return max(abs(a - b) for row, want in pairs for a, b in zip(row, want))
+
+        win.wait_for(True, what, lambda rows: furthest(rows) <= 1)
+
+    def track(setting):
+        """How far below the top of the Color node the track of one of its sliders is."""
+        return SETTING_Y + SETTING_ROW * SETTINGS.index(setting)
+
+    def slider(setting, value):
+        """The point on one of the Color node's sliders that stands for a value: its track
+        is half as many pixels long as there are values from one end to the other."""
+        return (color[0] + SLIDER_X + (value + 100) // 2, color[1] + track(setting))
+
+    def slid(setting, value, what, lit=True):
+        win.wait_for(((value + 100) // 2, lit), what, lambda rows: knob(rows, color, track(setting)))
+
+    def reset():
+        """A point on the Color node's Reset, at the far end from its name."""
+        return (color[0] + FIGURE_X + 18, color[1] + FIGURE_Y + 8)
+
+    def rings(rows):
+        """Check for wait_for: the sliders of the Color node whose knobs have rings round them."""
+        return [setting for setting in SETTINGS if ringed(rows, color, track(setting))]
+
+    def click_slider(setting):
+        """Click one of the sliders where its knob is, which leaves it set as it is."""
+        win.move(*slider(setting, now[setting]))
+        xdo("click", 1)
+        win.move(*rest)
+        win.wait_for([setting], f"after clicking the {setting} slider", rings)
+
+    def nudge(key, setting, steps):
+        """Press an arrow key and wait for one of the sliders to be a step up, or down, which
+        is as far as sliding it by a pixel takes it, and for the canvas to show that."""
+        xdo("key", key)
+        now[setting] += 2 * steps
+        slid(setting, now[setting], f"after pressing {key} to take {setting} to {now[setting]}", lit=False)
+        shows(adjusted(source, **now), f"after pressing {key} to take {setting} to {now[setting]}")
+
+    def unmoved(what):
+        """Give the canvas time to change, and check that it shows what it did."""
+        assert image(win.settled()) == adjusted(source, **now), what
+
+    def slide(setting, value):
+        """Take one of the sliders from where it is to a value, or as far that way as it goes."""
+        win.drag(slider(setting, now[setting]), slider(setting, value))
+        now[setting] = min(max(value, -100), 100)
+        win.move(*rest)
+        slid(setting, now[setting], f"after sliding {setting} to {value}", lit=False)
+
+    # A Color node from the palette is taller than the other nodes, and has three sliders
+    # that start in the middle. On its own it changes nothing.
+    place(COLOR_Y, color)
+    win.wait_for([color], "after dropping a Color node", lambda rows: nodes_shown(rows, COLOR_H))
+    win.wait_for([first, second, preview], "after dropping a Color node", nodes_shown)
+    for setting in SETTINGS:
+        slid(setting, 0, f"the {setting} of a new Color node", lit=False)
+    shows(source, "a Color node with no wires")
+    # With every slider at 0 its Reset has nothing to put back, and is a part of the node
+    # like any other.
+    win.move(*reset())
+    cursor.expect("grab", "pointing at the Reset of a new Color node")
+    win.wait_for([color], "pointing at the Reset of a new Color node", lambda rows: lit_shown(rows, COLOR_H))
+    win.move(*rest)
+
+    # It has one input and an output, half-way down its sides. An image wired through it
+    # shows as it is while the sliders are in the middle.
+    wire(dot(first, OUTPUT), dot(color, 0, inputs=1, height=COLOR_H))
+    wire(dot(color, OUTPUT, height=COLOR_H), into)
+    wired = win.settled()
+    assert wire_into(wired, color, 0, inputs=1, height=COLOR_H), "no wire into the Color node"
+    assert wire_into(wired, preview, 0, inputs=1), "no wire out of the Color node"
+    shows(source, "an image through a new Color node")
+
+    # A slider's knob lights up under the pointer, between arrows, and the node does not.
+    win.move(*slider("brightness", -20))
+    slid("brightness", 0, "pointing at a Color node's slider")
+    cursor.expect("ew-resize", "pointing at a Color node's slider")
+    assert lit_shown(win.capture(), COLOR_H) == [], "the node is lit as well as its slider"
+
+    # Pressed, the knob comes to the pointer, and for as long as it is held the canvas
+    # keeps up with it: at each place it is taken to, the image shows that much brighter
+    # or darker before it is taken on to the next.
+    xdo("mousedown", 1)
+    for value in (-20, 30, 64, -100, 40):
+        point = slider("brightness", value)
+        win.move(point[0], point[1] + (value - 30) // 4)
+        slid("brightness", value, f"sliding brightness to {value}")
+        shows(adjusted(source, brightness=value), f"while sliding brightness to {value}")
+    cursor.expect("ew-resize", "sliding brightness")
+    win.wait_for([color], "sliding brightness", lambda rows: picked_shown(rows, COLOR_H))
+    xdo("mouseup", 1)
+    win.move(*rest)
+    now["brightness"] = 40
+    slid("brightness", 40, "after sliding brightness", lit=False)
+    cursor.expect("grab", "after sliding brightness")
+    shows(adjusted(source, **now), "after sliding brightness")
+
+    # Contrast works on what brightness made, and saturation on what the two made.
+    slide("contrast", 50)
+    shows(adjusted(source, **now), "after sliding contrast")
+    slide("saturation", -60)
+    shows(adjusted(source, **now), "after sliding saturation")
+    for setting in SETTINGS:
+        slid(setting, now[setting], f"the {setting} once all three are set", lit=False)
+
+    # Escape puts a slider back where it was, and the canvas with it.
+    win.move(*slider("saturation", -60))
+    xdo("mousedown", 1)
+    win.move(*slider("saturation", 80))
+    slid("saturation", 80, "sliding saturation before Escape")
+    shows(adjusted(source, **{**now, "saturation": 80}), "sliding saturation before Escape")
+    xdo("key", "Escape")
+    shows(adjusted(source, **now), "after pressing Escape on a Color node's slider")
+    win.move(*slider("saturation", 90))
+    xdo("mouseup", 1)
+    slid("saturation", -60, "after letting go of a slider put back")
+    win.move(*rest)
+
+    # The slider that was pressed last has a ring round its knob, and no other has. A click
+    # on a slider's knob leaves it set as it was and brings the ring to it.
+    win.wait_for(["saturation"], "after sliding saturation", rings)
+    click_slider("brightness")
+    slid("brightness", 40, "after clicking the brightness slider", lit=False)
+    unmoved("a click on a slider's knob changed what shows")
+
+    # The arrow keys then nudge that slider, a step for each press: right and up take it
+    # up and left and down take it down, by 2, as sliding it by a pixel does. The other
+    # sliders stay as they are.
+    for key in ("Right", "Right", "Up", "Left", "Down", "Left", "Left"):
+        nudge(key, "brightness", 1 if key in ("Right", "Up") else -1)
+    assert now == dict(brightness=38, contrast=50, saturation=-60), now
+    nudge("Right", "brightness", 1)
+    win.wait_for(["brightness"], "after nudging brightness", rings)
+    slid("brightness", 40, "after nudging brightness there and back", lit=False)
+
+    # They stop at the slider's ends.
+    slide("saturation", 180)
+    xdo("key", "Right")
+    xdo("key", "Up")
+    unmoved("an arrow key nudged a slider past its top end")
+    slid("saturation", 100, "after nudging a slider at its top end", lit=False)
+    nudge("Left", "saturation", -1)
+    nudge("Right", "saturation", 1)
+    slide("saturation", -180)
+    xdo("key", "Left")
+    xdo("key", "Down")
+    unmoved("an arrow key nudged a slider past its bottom end")
+    slid("saturation", -100, "after nudging a slider at its bottom end", lit=False)
+    nudge("Right", "saturation", 1)
+    slide("saturation", -60)
+
+    # A click on another slider takes the ring and the keys to it.
+    click_slider("contrast")
+    nudge("Down", "contrast", -1)
+    nudge("Up", "contrast", 1)
+
+    # A press anywhere else leaves the keys no slider to nudge, as on the node's name,
+    # which picks the node. So does Escape, which leaves nothing picked.
+    win.move(color[0] + 60, color[1] + 15)
+    xdo("click", 1)
+    win.move(*rest)
+    win.wait_for([], "after clicking a Color node's name", rings)
+    win.wait_for([color], "after clicking a Color node's name", lambda rows: picked_shown(rows, COLOR_H))
+    for key in ("Right", "Up", "Left", "Left"):
+        xdo("key", key)
+    unmoved("an arrow key nudged a slider after a click on the node's name")
+    click_slider("saturation")
+    xdo("key", "Escape")
+    win.wait_for([], "after pressing Escape on a slider that was clicked", rings)
+    win.wait_for([], "after pressing Escape on a slider", lambda rows: picked_shown(rows, COLOR_H))
+    for key in ("Right", "Up", "Left", "Left"):
+        xdo("key", key)
+    unmoved("an arrow key nudged a slider after Escape")
+    for setting in SETTINGS:
+        slid(setting, now[setting], f"the {setting} after the arrow keys had no slider", lit=False)
+
+    # The sliders stop at their ends. With saturation all the way down only greys are
+    # left, and all the way up colours are twice as far from grey.
+    slide("saturation", -180)
+    greys = adjusted(source, **now)
+    assert all(row[i] == row[i + 1] == row[i + 2] for row in greys for i in range(0, len(row), 3))
+    shows(greys, "with no saturation")
+    slide("saturation", 180)
+    shows(adjusted(source, **now), "with all the saturation there is")
+    # With contrast all the way down everything is mid-grey, and all the way up every
+    # colour value is either none or all.
+    slide("contrast", -180)
+    shows([bytes((128, 128, 128)) * IMAGE_W] * IMAGE_H, "with no contrast")
+    slide("contrast", 180)
+    stark = adjusted(source, **now)
+    assert {value for row in stark for value in row} == {0, 255}
+    shows(stark, "with all the contrast there is")
+    # With brightness all the way up everything is white, and all the way down black.
+    slide("brightness", 180)
+    shows([bytes((255, 255, 255)) * IMAGE_W] * IMAGE_H, "with all the brightness there is")
+    slide("brightness", -180)
+    shows([bytes((0, 0, 0)) * IMAGE_W] * IMAGE_H, "with no brightness")
+    assert now == dict(brightness=-100, contrast=100, saturation=100), now
+
+    # After a Blend node, it adjusts what that node mixes.
+    slide("brightness", -20)
+    slide("contrast", 30)
+    slide("saturation", 40)
+    place(ITEM_Y, blend)
+    wire(dot(first, OUTPUT), dot(blend, 0))
+    wire(dot(second, OUTPUT), dot(blend, 1))
+    win.move(blend[0] + BUTTON[0], blend[1] + BUTTON[1])
+    xdo("click", 1)
+    win.move(blend[0] + MENU_X + MENU_W // 2, blend[1] + MENU_Y + MENU_ROW * MODES.index("multiply") + 10)
+    xdo("click", 1)
+    win.move(*rest)
+    shows(adjusted(source, **now), "with a Blend node that is not wired to the Color node")
+    wire(dot(blend, OUTPUT), dot(color, 0, inputs=1, height=COLOR_H))
+    shows(adjusted(doubled(source, "multiply", 50), **now), "a Color node after a Blend node")
+
+    # The canvas keeps up with the Blend node's slider through the Color node...
+    win.move(blend[0] + SLIDER_X + 50, blend[1] + SLIDER_Y)
+    xdo("mousedown", 1)
+    for percent in (80, 15, 70):
+        win.move(blend[0] + SLIDER_X + percent, blend[1] + SLIDER_Y)
+        shows(adjusted(doubled(source, "multiply", percent), **now), f"while sliding a strength to {percent}")
+    xdo("mouseup", 1)
+    win.move(*rest)
+    # ...as it does when the arrow keys nudge that slider, a percent for each press...
+    win.wait_for(True, "after sliding a strength", lambda rows: ringed(rows, blend) and rings(rows) == [])
+    for key, percent in (("Left", 69), ("Down", 68), ("Right", 69), ("Up", 70)):
+        xdo("key", key)
+        shows(adjusted(doubled(source, "multiply", percent), **now), f"after pressing {key} on a strength")
+    # ...and with the Color node's own sliders after that.
+    slide("brightness", 10)
+    shows(adjusted(doubled(source, "multiply", 70), **now), "after sliding brightness after a Blend node")
+
+    # Where the Blend node lets the canvas through, so does the Color node, which adjusts
+    # the colours of what there is. Brightness all the way up leaves that much white.
+    win.move(*wire_middle(second, blend, 1))
+    xdo("click", 1)
+    xdo("key", "Delete")
+    win.move(*rest)
+    shows_through(30, "after removing the wire into the Blend node's second input")
+    slide("brightness", 180)
+    alpha = (255 * 30 + 50) // 100
+    win.wait_for(
+        True,
+        "a see-through image at full brightness",
+        lambda rows: all(
+            abs(value - alpha - win.background[i % 3] * (255 - alpha) / 255) <= 1
+            for row in image(rows)
+            for i, value in enumerate(row)
+        ),
+    )
+    slide("brightness", 10)
+    shows_through(30, "after sliding brightness back")
+
+    # With no Blend node there is nothing for it to adjust, whatever its settings, until
+    # an image is wired into it again.
+    win.move(blend[0] + NODE_W // 2, blend[1] + 12)
+    xdo("click", 1)
+    xdo("key", "Delete")
+    win.move(*rest)
+    win.wait_for([first, second, preview], "after removing the Blend node", nodes_shown)
+    shows(blank, "a Color node with nothing wired into it")
+    slide("contrast", -40)
+    shows(blank, "after sliding the contrast of nothing")
+    wire(dot(second, OUTPUT), dot(color, 0, inputs=1, height=COLOR_H))
+    shows(adjusted(source, **now), "with an image wired into the Color node again")
+
+    # A drag from anywhere but a dot or a slider moves the node, with its wires, and
+    # changes none of its settings: from its name, or from a setting's.
+    for hold in ((60, 15), (30, SETTING_Y + SETTING_ROW - 11)):
+        win.drag((color[0] + hold[0], color[1] + hold[1]), (color[0] + hold[0] + 30, color[1] + hold[1] + 20))
+        color = (color[0] + 30, color[1] + 20)
+        win.move(*rest)
+        win.wait_for([color], "after dragging a Color node", lambda rows: picked_shown(rows, COLOR_H))
+        for setting in SETTINGS:
+            slid(setting, now[setting], f"the {setting} of a Color node that was dragged", lit=False)
+    moved = win.settled()
+    assert wire_into(moved, color, 0, inputs=1, height=COLOR_H), "the wire in did not follow the node"
+    assert ends_at(wire_from(moved, color, COLOR_H), into, within=PORT_R + 3), "nor did the wire out"
+    shows(adjusted(source, **now), "after dragging a Color node")
+
+    # Once a slider is off 0, Reset shows a pointing hand, and the node does not light up
+    # there. A drag from it moves the node and puts nothing back.
+    win.move(*reset())
+    cursor.expect("pointer", "pointing at Reset")
+    win.move(*rest)
+    xdo("click", 1)
+    win.move(*reset())
+    win.wait_for([color], "pointing at Reset", lambda rows: nodes_shown(rows, COLOR_H))
+    assert lit_shown(win.settled(), COLOR_H) == [], "the node is lit as well as its Reset"
+    win.drag(reset(), (reset()[0] - 30, reset()[1] - 20))
+    color = (color[0] - 30, color[1] - 20)
+    win.move(*rest)
+    win.wait_for([color], "after dragging a Color node by its Reset", lambda rows: picked_shown(rows, COLOR_H))
+    for setting in SETTINGS:
+        slid(setting, now[setting], f"the {setting} of a Color node dragged by its Reset", lit=False)
+    shows(adjusted(source, **now), "after dragging a Color node by its Reset")
+
+    # A click on it puts all three sliders back to 0 at once, which leaves the image as it
+    # is and Reset with nothing more to do.
+    assert all(now.values()), now
+    win.move(*reset())
+    xdo("click", 1)
+    for setting in SETTINGS:
+        slid(setting, 0, f"the {setting} after Reset", lit=False)
+    shows(source, "after Reset")
+    cursor.expect("grab", "pointing at Reset with nothing to put back")
+    xdo("click", 1)
+    win.move(*rest)
+    win.wait_for([color], "after clicking Reset twice", lambda rows: picked_shown(rows, COLOR_H))
+    shows(source, "after clicking Reset twice")
+    now.update(dict.fromkeys(SETTINGS, 0))
+    # The sliders go on from there.
+    slide("contrast", 30)
+    shows(adjusted(source, **now), "after sliding contrast after Reset")
+
+    # Delete removes the picked Color node and its wires, which leaves the Preview node
+    # with none, and the canvas with the image as it is.
+    xdo("key", "Delete")
+    win.wait_for([], "after removing the Color node", lambda rows: nodes_shown(rows, COLOR_H))
+    win.wait_for([first, second, preview], "after removing the Color node", nodes_shown)
+    shows(source, "after removing the Color node")
 
 
 def main():
@@ -1740,7 +2171,7 @@ def main():
         node_checks(win, cursor, *palette_checks(win, cursor, opened))
         nodes = wire_shape_checks(win, *wire_checks(win, cursor))
         node_pick_checks(win, cursor, wire_pick_checks(win, cursor, wid, nodes))
-        blend_checks(win, cursor, nodes, source, opened)
+        color_checks(win, cursor, blend_checks(win, cursor, nodes, source, opened), source, opened)
 
         assert viewer.poll() is None, "viewer exited"
     finally:
